@@ -1,0 +1,712 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+NavController — 统一导航控制器
+
+订阅 /nav_path:
+    - 0 点且带发送时间戳 -> 停止当前段并确认
+    - 1 点  -> ROTATE (原地旋转)
+    - 2 点  -> 首端 ROTATE (原地对准航线角 path_yaw) -> LOS
+               (直线巡航, 可切 AVOID / ALIGN)
+"""
+
+import math
+import time
+import numpy as np
+from sensor_msgs.msg import PointCloud2
+from sensor_msgs_py.point_cloud2 import read_points_numpy
+from multi_robot_navigation.core.sweep import project, blocked
+
+import rclpy
+from rclpy.node import Node
+from geometry_msgs.msg import Twist
+from nav_msgs.msg import Path
+from std_msgs.msg import Bool, String
+from tf2_ros import Buffer, TransformListener
+
+from multi_robot_navigation.core.brake_core import (
+    YawBrakeController,
+    YBrakeController,
+)
+from multi_robot_navigation.core.los_core import LosController
+from multi_robot_navigation.core.avoid_core import AvoidController
+from multi_robot_navigation.core.config_loader import load_yaml_config
+from multi_robot_navigation.core.nav_core import (
+    Mode,
+    compute_errors,
+    norm_angle,
+)
+from multi_robot_navigation.utils.nav_protocol import segment_id
+from multi_robot_navigation.utils.geometry_utils import quaternion_to_yaw
+
+
+class NavController(Node):
+
+    def __init__(self):
+        super().__init__("nav_controller")
+
+        self.global_frame = self.declare_parameter('global_frame', 'map').value
+        self.tf_timeout = self.declare_parameter('tf_timeout', 0.0).value
+        cfg = load_yaml_config()
+        nav_cfg = cfg.get("NavController", {})
+        yaw_cfg = cfg.get("YawBrakeController", {})
+        y_cfg = cfg.get("YBrakeController", {})
+        los_cfg = cfg.get("LosController", {})
+        avd_cfg = cfg.get("AvoidController", {})
+
+        self.dt = float(nav_cfg.get("control_period", 0.05))
+        self.arrive_n = int(nav_cfg.get("arrive_n", 5))
+        self.tf_offset_x = float(avd_cfg.get("tf_offset_x", 0.4))
+        self.yaw_deadband_deg = float(yaw_cfg.get("yaw_deadband", 0.5))
+
+        self.yaw_ctrl = YawBrakeController(
+            ayaw=float(yaw_cfg.get("ayaw", 0.5)),
+            wz_max=float(yaw_cfg.get("wz_max", 0.7)),
+            yaw_deadband=float(yaw_cfg.get("yaw_deadband", 0.5)),
+            arrive_n=self.arrive_n,
+            dt=self.dt,
+            wz_dead=float(yaw_cfg.get("wz_dead", 0.2)),
+            vx_comp=float(yaw_cfg.get("vx_comp", 0.15)),
+        )
+
+        self.los = LosController(
+            k_steer=float(los_cfg.get("k_steer", 1.0)),
+            l_min=float(los_cfg.get("l_min", 0.8)),
+            l_max=float(los_cfg.get("l_max", 1.8)),
+            beta_cap_deg=float(los_cfg.get("beta_cap_deg", 12.0)),
+            e_deadband=float(los_cfg.get("e_deadband", 0.08)),
+            k_yaw=float(los_cfg.get("k_yaw", 1.5)),
+            wz_max=float(los_cfg.get("wz_max", 0.7)),
+            slow_yaw_deg=float(los_cfg.get("slow_yaw_deg", 40.0)),
+            slow_lat=float(los_cfg.get("slow_lat", 0.15)),
+            vx_min=float(los_cfg.get("vx_min", 0.5)),
+            vx_max=float(los_cfg.get("vx_max", 1.2)),
+            ax=float(los_cfg.get("ax", 0.5)),
+            ayaw=float(los_cfg.get("ayaw", 0.5)),
+            x_deadband=float(los_cfg.get("x_deadband", 0.05)),
+            y_deadband=float(los_cfg.get("y_deadband", 0.08)),
+            yaw_deadband=float(los_cfg.get("yaw_deadband", 3.0)),
+            arrive_n=self.arrive_n,
+            dt=self.dt,
+        )
+
+        self.y_ctrl = YBrakeController(
+            a_stop=float(y_cfg.get("a_stop", 0.5)),
+            vy_max=float(y_cfg.get("vy_max", 0.25)),
+            vy_min=float(y_cfg.get("vy_min", 0.2)),
+            y_deadband=float(y_cfg.get("y_deadband", 0.06)),
+            slew=float(y_cfg.get("slew", 0.5)),
+            arrive_n=self.arrive_n,
+            dt=self.dt,
+        )
+
+        self.z_deadband = float(los_cfg.get("z_deadband", 0.15))
+
+        self.brake_dist = (self.los.vx_max ** 2) / (2.0 * self.los.ax)
+        self.avoid_ctrl = AvoidController(
+            vy_avoid=float(avd_cfg.get("vy_avoid", 0.3)),
+            avoid_forward_time=float(
+                avd_cfg.get("avoid_forward_time", 2.0)),
+            avoid_safe_dist=float(avd_cfg.get("avoid_safe_dist", 0.6)),
+            ax=float(los_cfg.get("ax", 0.5)),
+            dt=self.dt,
+        )
+
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+
+        self.cmd_pub = self.create_publisher(Twist, "/cmd_vel", 10)
+        self._segment_id = ""
+        self.stopped_pub = self.create_publisher(String, "/nav_stopped", 10)
+        self.complete_pub = self.create_publisher(
+            String, "/nav_complete", 10)
+        self.create_subscription(Path, "/nav_path", self.path_cb, 10)
+        self.create_subscription(
+            String, "/obstacle_state", self.obs_cb, 10)
+        self.create_subscription(String, "/nav_pause", self.pause_cb, 10)
+        self.create_subscription(String, "/nav_resume", self.resume_cb, 10)
+        self.create_subscription(String, "/nav_cancel", self.cancel_cb, 10)
+
+        self.mode = Mode.IDLE
+        self.is_active = False
+        self.is_paused = False
+
+        self.l_front = False
+        self.r_front = False
+        self.front_obs = False
+        self.left_obs = False
+        self.right_obs = False
+        self.front_x = None
+
+        self.target_yaw = None
+        self.target_x = None
+        self.target_y = None
+        self.target_z = None
+        self.path_yaw = None
+
+        self._align_phase = "YAW"
+        self._rotate_then_los = False   # 首端 ROTATE 完成后进 LOS
+
+        self._last_vx = 0.0
+        self._last_vy = 0.0
+        self._last_wz = 0.0
+
+        self._last_tel = float("-inf")
+
+        self.guard = self.declare_parameter("cloud_guard",False).value
+        self.cloud_time = None
+        if self.guard:
+            values = self.declare_parameter("base_from_imu",np.eye(4).flatten().tolist()).value
+            self.base_from_imu = np.array(values).reshape(4,4)
+            self.create_subscription(PointCloud2, "/fastlio2/body_cloud", self.cloud_cb, 1)
+        self._progress = None
+        self._fault = False
+        self.create_timer(self.dt, self.control_loop)
+        if self.global_frame == 'field':
+            self.ready_pub = self.create_publisher(Bool,'/br/controller_ready',1)
+            self.create_timer(.1,self.report_ready)
+
+        self.get_logger().info("🚀 NavController 已启动")
+
+    def path_cb(self, msg: Path):
+        if msg.poses and msg.header.frame_id != self.global_frame:
+            self.get_logger().error("Rejected path in unexpected frame")
+            return
+        token = segment_id(msg)
+        if not msg.poses and token:
+            # Acknowledge even if the old segment finished just before stop.
+            self._stop_segment()
+            self.stopped_pub.publish(String(data=token))
+            return
+        if self.is_active:
+            self.get_logger().warn("⚠️ 导航中, 忽略新路径")
+            return
+
+        self._fault = False
+        self._progress = None
+        n = len(msg.poses)
+
+        if n == 1:
+            self._segment_id = token
+            self.target_yaw = quaternion_to_yaw(
+                msg.poses[0].pose.orientation)
+            self.mode = Mode.ROTATE
+            self._rotate_then_los = False
+            self.yaw_ctrl.reset()
+            self.is_active = True
+            self.is_paused = False
+            self._last_tel = float("-inf")
+            self.get_logger().info(
+                f"📥 ROTATE 目标 yaw="
+                f"{math.degrees(self.target_yaw):+.1f}°"
+            )
+
+        elif n == 2:
+            p0 = msg.poses[0].pose.position
+            p1 = msg.poses[1].pose.position
+            dx = p1.x - p0.x
+            dy = p1.y - p0.y
+            if abs(dx) < 1e-6 and abs(dy) < 1e-6:
+                self.get_logger().error(
+                    "❌ 两点重合 (原地旋转请发 1 个 pose)")
+                return
+
+            self._segment_id = token
+            self.target_x = p1.x
+            self.target_y = p1.y
+            self.target_z = p1.z
+            self.path_yaw = math.atan2(dy, dx)
+
+            # 首端 ROTATE: 原地对准航线角, 完成后进 LOS
+            self.target_yaw = self.path_yaw
+            self.mode = Mode.ROTATE
+            self._rotate_then_los = True
+            self.yaw_ctrl.reset()
+            self.is_active = True
+            self.is_paused = False
+            self._last_tel = float("-inf")
+            self.get_logger().info(
+                f"📥 LOS 段 ({p0.x:+.2f},{p0.y:+.2f})->"
+                f"({p1.x:+.2f},{p1.y:+.2f}) | "
+                f"首端 ROTATE 对准 path_yaw="
+                f"{math.degrees(self.path_yaw):+.1f}°"
+            )
+
+        else:
+            self.get_logger().error(
+                f"❌ /nav_path 需 1 或 2 点, 收到 {n}")
+
+    def obs_cb(self, msg: String):
+        raw = (msg.data or "").strip()
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+
+        self.l_front = False
+        self.r_front = False
+        self.left_obs = False
+        self.right_obs = False
+        self.front_x = None
+
+        for p in parts:
+            if ":" in p:
+                name, val = p.split(":", 1)
+                name = name.strip()
+                try:
+                    v = float(val)
+                except ValueError:
+                    v = None
+            else:
+                name = p
+                v = None
+
+            if name == "l_front":
+                self.l_front = True
+                self.front_x = v
+            elif name == "r_front":
+                self.r_front = True
+                self.front_x = v
+            elif name == "left":
+                self.left_obs = True
+            elif name == "right":
+                self.right_obs = True
+
+        self.front_obs = self.l_front or self.r_front
+
+    def _reset_obstacle_cache(self):
+        self.l_front = False
+        self.r_front = False
+        self.front_obs = False
+        self.left_obs = False
+        self.right_obs = False
+        self.front_x = None
+
+    def pause_cb(self, msg: String):
+        if not self.is_active:
+            self.get_logger().warn("⚠️ 无任务, 忽略 pause")
+            return
+        if self.is_paused:
+            return
+        self.is_paused = True
+        self._publish_stop()
+        self.get_logger().info("⏸️ 导航暂停")
+
+    def resume_cb(self, msg: String):
+        if not self.is_active:
+            self.get_logger().warn("⚠️ 无任务, 忽略 resume")
+            return
+        if not self.is_paused or self._fault:
+            return
+        self._progress = None
+        self.is_paused = False
+        self.los.reset()
+        self.avoid_ctrl.reset()
+        self.yaw_ctrl.reset()
+        self.y_ctrl.reset()
+        self._last_tel = float("-inf")
+        self.get_logger().info("▶️ 导航恢复")
+
+    def cancel_cb(self, msg: String):
+        if not self.is_active:
+            self.get_logger().warn("⚠️ 无任务, 忽略 cancel")
+            return
+        self._stop_segment()
+        self.get_logger().info("🛑 导航取消 -> IDLE")
+
+    def _stop_segment(self):
+        self._publish_stop()
+        self._segment_id = ""
+        self.is_active = False
+        self.is_paused = False
+        self.mode = Mode.IDLE
+        self._rotate_then_los = False
+        self._reset_obstacle_cache()
+        self.los.reset()
+        self.avoid_ctrl.reset()
+        self.yaw_ctrl.reset()
+        self.y_ctrl.reset()
+
+    def _get_pose(self):
+        try:
+            t = self.tf_buffer.lookup_transform(
+                self.global_frame, "base_link", rclpy.time.Time())
+            age = (self.get_clock().now() - rclpy.time.Time.from_msg(t.header.stamp)).nanoseconds * 1e-9
+            if self.tf_timeout > 0 and not -0.05 <= age <= self.tf_timeout:
+                return None
+        except Exception:
+            return None
+        p = t.transform.translation
+        yaw = quaternion_to_yaw(t.transform.rotation)
+        return p.x, p.y, p.z, yaw
+
+    def control_loop(self):
+        if not self.is_active:
+            return
+
+        if self.is_paused:
+            self._publish_stop()
+            return
+
+        pose = self._get_pose()
+        if pose is None or not all(map(math.isfinite, pose)):
+            self._hold("定位过期或无效")
+            return
+        if self.global_frame == 'field':
+            x,y,z,yaw = pose
+            now = time.monotonic()
+            if self._progress:
+                px,py,pz,pa,last = self._progress
+                moved = math.hypot(x-px,y-py)
+                angle = abs(norm_angle(yaw-pa))
+                if moved > .35 or abs(z-pz) > .18 or angle > math.radians(20):
+                    self._hold("位姿突变")
+                    return
+                if moved < .025 and angle < math.radians(2):
+                    if now-last > 10:
+                        self._hold("超过 10 s 无运动进展")
+                        return
+                else:
+                    self._progress = None
+            if self._progress is None:
+                self._progress = (x,y,z,yaw,now)
+
+        cur_x, cur_y, cur_z, cur_yaw = pose
+
+        old_mode = self.mode
+
+        if self.mode == Mode.ROTATE:
+            self._run_rotate(cur_yaw)
+        elif self.mode == Mode.LOS:
+            self._run_los(cur_x, cur_y, cur_z, cur_yaw)
+        elif self.mode == Mode.AVOID:
+            self._run_avoid(cur_x, cur_y, cur_z, cur_yaw)
+        elif self.mode == Mode.ALIGN:
+            self._run_align(cur_x, cur_y, cur_z, cur_yaw)
+
+        if old_mode != self.mode:
+            self.get_logger().info(f"🔄 {old_mode} -> {self.mode}")
+
+        self._log_telemetry(cur_x, cur_y, cur_z, cur_yaw)
+
+    def _run_rotate(self, cur_yaw):
+        err_yaw = norm_angle(self.target_yaw - cur_yaw)
+        wz, vx_comp, aligned = self.yaw_ctrl.step(err_yaw)
+        self._publish(vx_comp, 0.0, wz)
+
+        if aligned:
+            if self._rotate_then_los:
+                # 首端对准完成 -> 重置 LOS 初始状态再切入
+                self._rotate_then_los = False
+                self.mode = Mode.LOS
+                self.los.reset()
+                self.avoid_ctrl.reset()
+                self._reset_obstacle_cache()
+                self.get_logger().info(
+                    "🎯 首端 ROTATE 完成 -> LOS | "
+                    f"err_yaw={math.degrees(abs(err_yaw)):.2f}°")
+            else:
+                self._finish(
+                    f"ROTATE err_yaw={math.degrees(abs(err_yaw)):.2f}°")
+
+    def _run_los(self, cur_x, cur_y, cur_z, cur_yaw):
+        err = compute_errors(
+            cur_x, cur_y, cur_z, cur_yaw,
+            self.target_x, self.target_y, self.target_z, self.path_yaw)
+
+        if self._should_avoid(err.x, self.front_obs, self.front_x):
+            self.mode = Mode.AVOID
+            self.avoid_ctrl.reset()
+            return
+
+        vx, wz, aligned, arrived = self.los.step(
+            err.x, err.y, cur_yaw, self.path_yaw)
+
+        if err.x < self.los.x_deadband:
+            y_ok = abs(err.y) < self.los.y_deadband
+            yaw_ok = abs(err.yaw) < self.los.yaw_deadband
+            z_ok = abs(err.z) < self.z_deadband
+
+            if y_ok and yaw_ok and z_ok:
+                if arrived:
+                    self._finish(
+                        f"LOS err_x={err.x:+.3f}m err_y={err.y:+.3f}m "
+                        f"err_z={err.z:+.3f}m")
+                    return
+                self._publish(0.0, 0.0, 0.0)
+                return
+
+            self._publish(0.0, 0.0, 0.0)
+            self._enter_align(err.yaw, err.y, err.x)
+            return
+
+        self._publish(vx, 0.0, wz)
+
+    def _enter_align(self, err_yaw, err_y, err_x):
+        self.mode = Mode.ALIGN
+        self.yaw_ctrl.reset()
+        self.y_ctrl.reset()
+        if abs(err_yaw) < self.los.yaw_deadband:
+            self._align_phase = "LAT"
+        else:
+            self._align_phase = "YAW"
+        self.get_logger().info(
+            f"🎯 进入 ALIGN (err_yaw={math.degrees(err_yaw):+.2f}° "
+            f"err_x={err_x:+.3f}m, err_y={err_y:+.3f}m)")
+
+    def _run_align(self, cur_x, cur_y, cur_z, cur_yaw):
+        err = compute_errors(
+            cur_x, cur_y, cur_z, cur_yaw,
+            self.target_x, self.target_y, self.target_z, self.path_yaw)
+
+        if self._align_phase == "YAW":
+            wz, _, _ = self.yaw_ctrl.step(err.yaw)
+            self._publish(0.0, 0.0, wz)
+            if abs(err.yaw) < self.los.yaw_deadband:
+                self._align_phase = "LAT"
+                self.get_logger().info("🎯 ALIGN YAW 完成 -> LAT")
+            return
+
+        if self._align_phase == "LAT":
+            if err.y > 0 and self.right_obs:
+                self._publish(0.0, 0.0, 0.0)
+                return
+            if err.y < 0 and self.left_obs:
+                self._publish(0.0, 0.0, 0.0)
+                return
+
+            vy, arrived = self.y_ctrl.step(err.y)
+            self._publish(0.0, vy, 0.0)
+            if arrived:
+                # err.y 和 err.yaw 都到位, 检查 err.x 和 err_z
+                if (err.x < self.los.x_deadband
+                        and abs(err.z) < self.z_deadband):
+                    self._finish(
+                        f"ALIGN err_x={err.x:+.3f}m "
+                        f"err_y={err.y:+.3f}m "
+                        f"err_z={err.z:+.3f}m "
+                        f"err_yaw={math.degrees(err.yaw):+.2f}°")
+                else:
+                    # err.x 没到 -> 回 LOS 重修 err.x
+                    self.get_logger().info(
+                        f"🔄 ALIGN 完成但 err_x={err.x:+.3f}m "
+                        f"未到死区, 回 LOS")
+                    self.mode = Mode.LOS
+                    self.los.reset()
+            return
+
+    def _run_avoid(self, cur_x, cur_y, cur_z, cur_yaw):
+        err = compute_errors(
+            cur_x, cur_y, cur_z, cur_yaw,
+            self.target_x, self.target_y, self.target_z, self.path_yaw)
+
+        if err.x < self.los.x_deadband:
+            self._publish(0.0, 0.0, 0.0)
+            y_ok = abs(err.y) < self.los.y_deadband
+            yaw_ok = abs(err.yaw) < self.los.yaw_deadband
+            z_ok = abs(err.z) < self.z_deadband
+            if y_ok and yaw_ok and z_ok:
+                self._finish(
+                    f"AVOID->终点 err_x={err.x:+.3f}m "
+                    f"err_y={err.y:+.3f}m err_z={err.z:+.3f}m")
+            else:
+                self._enter_align(err.yaw, err.y, err.x)
+            return
+
+        vx_ext, vy, done = self.avoid_ctrl.step(
+            self.front_obs, self.left_obs, self.right_obs,
+            self.front_x, self.l_front, self.r_front,
+            err.y, time.monotonic())
+
+        if vx_ext is None:
+            vx, _, _, _ = self.los.step(
+                err.x, err.y, cur_yaw, self.path_yaw)
+        else:
+            vx = vx_ext
+
+        self._publish(vx, vy, 0.0)
+
+        if done:
+            self.get_logger().info("✅ 避障完成, 回 LOS")
+            self.los.reset()
+            self.mode = Mode.LOS
+
+    def _should_avoid(self, err_x_rem, front_obs, front_x) -> bool:
+        if not front_obs:
+            return False
+
+        if err_x_rem >= self.brake_dist:
+            return True
+
+        if front_x is None:
+            return True
+
+        lidar_to_goal = err_x_rem - self.tf_offset_x
+        if front_x > lidar_to_goal:
+            return False
+
+        return True
+
+    def _finish(self, detail: str):
+        self._publish_stop()
+        self.complete_pub.publish(String(data=self._segment_id))
+        self._segment_id = ""
+        self.is_active = False
+        self.is_paused = False
+        self.mode = Mode.IDLE
+        self._rotate_then_los = False
+        self._reset_obstacle_cache()
+        self.get_logger().info(f"✅ 完成 | {detail}")
+
+    def report_ready(self):
+        current = self._get_pose()
+        ok = current is not None and all(map(math.isfinite, current))
+        if self.guard:
+            ok = ok and self.cloud_time is not None and -.05 <= (self.get_clock().now()-self.cloud_time).nanoseconds*1e-9 <= .35
+        self.ready_pub.publish(Bool(data=ok))
+
+    def cloud_cb(self, msg):
+        self.cloud_time = None
+        if msg.header.frame_id != "body" or not msg.data:
+            return
+        try:
+            points = read_points_numpy(msg,field_names=["x","y","z"],skip_nans=True)
+            self.guard_xy = project(points.reshape(-1,3),self.base_from_imu)
+            self.cloud_time = rclpy.time.Time.from_msg(msg.header.stamp)
+        except (ValueError,AssertionError,KeyError,TypeError) as exc:
+            self.get_logger().warning(f"Invalid obstacle cloud: {exc}")
+
+    def _hold(self, reason):
+        self._publish_stop()
+        if self.global_frame == 'field':
+            self._fault = self.is_paused = True
+            self.get_logger().error(reason + "，已锁停，请确认后重新下发目标")
+
+    def _publish(self, vx: float, vy: float, wz: float):
+        if not all(math.isfinite(v) for v in (vx,vy,wz)):
+            self._hold("无效速度")
+            return
+        if self.guard and (vx or vy or wz):
+            if self.cloud_time is None or not -.05 <= (self.get_clock().now()-self.cloud_time).nanoseconds*1e-9 <= .35:
+                self._hold("障碍点云缺失或过期")
+                return
+            if blocked(self.guard_xy,vx,vy,wz):
+                self._hold("预测运动范围有障碍")
+                return
+        self._last_vx = float(vx)
+        self._last_vy = float(vy)
+        self._last_wz = float(wz)
+
+        cmd = Twist()
+        cmd.linear.x = self._last_vx
+        cmd.linear.y = self._last_vy
+        cmd.angular.z = self._last_wz
+        self.cmd_pub.publish(cmd)
+
+    def _publish_stop(self):
+        self.cmd_pub.publish(Twist())
+
+    def _log_telemetry(self, cur_x, cur_y, cur_z, cur_yaw):
+        now = time.monotonic()
+        if now - self._last_tel < 0.5:
+            return
+        self._last_tel = now
+
+        parts = []
+        if self.l_front:
+            parts.append("🚫前左")
+        elif self.r_front:
+            parts.append("🚫前右")
+        if self.left_obs:
+            parts.append("🚫左")
+        if self.right_obs:
+            parts.append("🚫右")
+        obs_str = " │ " + " ".join(parts) if parts else ""
+
+        speed_str = (
+            f" │ vx={self._last_vx:+.3f} "
+            f"vy={self._last_vy:+.3f} "
+            f"wz={self._last_wz:+.3f}"
+        )
+
+        if self.mode == Mode.ROTATE:
+            err_yaw = norm_angle(self.target_yaw - cur_yaw)
+            yaw_ok = "✅" if abs(err_yaw) < math.radians(
+                self.yaw_deadband_deg) else "❌"
+            self.get_logger().info(
+                f"📡 [ROTATE] "
+                f"err_yaw={math.degrees(err_yaw):+6.2f}°{yaw_ok}"
+                f"{speed_str}"
+                f"{obs_str}"
+            )
+
+        elif self.mode == Mode.LOS:
+            err = compute_errors(
+                cur_x, cur_y, cur_z, cur_yaw,
+                self.target_x, self.target_y, self.target_z,
+                self.path_yaw)
+            x_ok = "✅" if abs(err.x) < self.los.x_deadband else "❌"
+            y_ok = "✅" if abs(err.y) < self.los.y_deadband else "❌"
+            z_ok = "✅" if abs(err.z) < self.z_deadband else "❌"
+            yaw_ok = "✅" if abs(err.yaw) < self.los.yaw_deadband else "❌"
+            self.get_logger().info(
+                f"🔼 [LOS] gamma={math.degrees(self.los.last_gamma):+5.1f}° "
+                f"err_x={err.x:+.3f}m{x_ok} "
+                f"err_y={err.y:+.3f}m{y_ok} "
+                f"err_z={err.z:+.3f}m{z_ok} "
+                f"err_yaw={math.degrees(err.yaw):+6.2f}°{yaw_ok}"
+                f"{speed_str}{obs_str}"
+            )
+
+        elif self.mode == Mode.ALIGN:
+            err = compute_errors(
+                cur_x, cur_y, cur_z, cur_yaw,
+                self.target_x, self.target_y, self.target_z,
+                self.path_yaw)
+            y_ok = "✅" if abs(err.y) < self.los.y_deadband else "❌"
+            z_ok = "✅" if abs(err.z) < self.z_deadband else "❌"
+            yaw_ok = "✅" if abs(err.yaw) < self.los.yaw_deadband else "❌"
+            self.get_logger().info(
+                f"🎯 [ALIGN:{self._align_phase}] "
+                f"err_y={err.y:+.3f}m{y_ok} "
+                f"err_z={err.z:+.3f}m{z_ok} "
+                f"err_yaw={math.degrees(err.yaw):+6.2f}°{yaw_ok}"
+                f"{speed_str}{obs_str}"
+            )
+
+        elif self.mode == Mode.AVOID:
+            err = compute_errors(
+                cur_x, cur_y, cur_z, cur_yaw,
+                self.target_x, self.target_y, self.target_z,
+                self.path_yaw)
+            x_ok = "✅" if abs(err.x) < self.los.x_deadband else "❌"
+            y_ok = "✅" if abs(err.y) < self.los.y_deadband else "❌"
+            z_ok = "✅" if abs(err.z) < self.z_deadband else "❌"
+            yaw_ok = "✅" if abs(err.yaw) < self.los.yaw_deadband else "❌"
+            self.get_logger().info(
+                f"🚧 [AVOID] "
+                f"err_x={err.x:+.3f}m{x_ok} "
+                f"err_y={err.y:+.3f}m{y_ok} "
+                f"err_z={err.z:+.3f}m{z_ok} "
+                f"err_yaw={math.degrees(err.yaw):+6.2f}°{yaw_ok}"
+                f"{speed_str}"
+                f"{obs_str}"
+            )
+
+    def destroy_node(self) -> bool:
+        if self.context.ok():
+            self._publish_stop()
+        return super().destroy_node()
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = NavController()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()

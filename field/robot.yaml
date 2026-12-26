@@ -1,0 +1,3 @@
+# [x,y,z,roll,pitch,yaw], metres and radians. Base origin at support plane.
+# Assumed rigid mount. Confirm with measured sensor centre before driving.
+base_from_lidar: [0.35, 0.0, 0.70, 0.0, 0.2617993877991494, 0.0]

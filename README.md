@@ -1,0 +1,25 @@
+# BR · ROBOCON 2027 上位机
+
+**[order.md — 启动、打点、换场、联调和测试](order.md)** · [选型与单网线通信草案](docs/engineering.md)
+
+ROS 2 Jazzy。MID-360 → FAST-LIO2 → 已有地图 Localizer 或在线 PGO → field → 同层拓扑规划 → LOS 控制预览。下位机固件独立维护。只提供预览和本机通信实验，不直接驱动实体车。
+
+## 运行关系
+
+- 建图时同步处理点云和里程计。停车窗口在连续 odom 内平均位置和同半球四元数。相对位姿为 inverse(odom_from_key) × odom_from_base。保存时以同一份关键帧优化结果生成 PCD 和 map_from_key × key_from_base。
+- 导航时按 site、team 和 start 取固定启动位。有校验匹配的地图则尝试已有地图配准。通过两次 ICP 和初始位姿检查后使用它。文件缺失、地图指纹不符、载入失败、ICP 拒绝或启动超时则使用 PGO。严格定位模式不回退。
+- 启动要求至少三帧新鲜同步里程计，跨度至少 0.15 秒。此时移动超过 5 cm 或 4° 会阻止初始化。在线 SLAM 的 field_from_map 由已知启动位姿和同步的底盘位姿求得。运行中禁止擅自重设启动位置。
+- 候选 TF 走独立话题，只有 selector 向公共 TF 发布 map → odom。整链为 field → map → odom → body → base_link。body 为 IMU，body → livox_frame 为雷达外参。未解决精确外参或没有独立场地检查时不得把算法成功标志当作实车发车许可。
+
+## 代码入口
+
+| 目录 | 功能 |
+|---|---|
+| [br_bringup](src/br_bringup) | 启动、定位选源、打点菜单、坐标推算和 TCP 自测 |
+| [FASTLIO2_ROS2](src/FASTLIO2_ROS2) | LIO、PGO、ICP、HBA、ROS 服务 |
+| [livox_ros_driver2](src/livox_ros_driver2) | MID-360 驱动 |
+| [multi_robot_navigation](src/multi_robot_navigation) | 现场拓扑图和控制预览 |
+| [field](field) | 理论参考点、启动位姿、拓扑、安装参数 |
+| [tests](tests) | 合成数据验证，不能替代实机验收 |
+
+本仓库使用源码快照，保留各组件许可证。[FASTLIO2_ROS2](https://github.com/liangheming/FASTLIO2_ROS2/tree/7baa59f7339ba88ce3b646fe35b23f61031c5d3f) 和 [Livox 驱动](https://github.com/Livox-SDK/livox_ros_driver2/tree/4a1def929e5b59c7a8122d19fce6efba581ce9f7) 包含本地适配。旧项目的启动文件仅供参考，BR 请使用统一入口。没有打包已有比赛数据、个人设置或下位机代码。

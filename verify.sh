@@ -1,0 +1,14 @@
+#!/bin/bash
+set -e
+cd "$(dirname "$0")"
+source ./env.sh
+export ROS_DOMAIN_ID=163 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+python3 -m pytest -q tests/test_field.py tests/test_workflow.py src/multi_robot_navigation/test/test_preempt.py
+python3 -m br_bringup.wire
+ROS_DOMAIN_ID=162 python3 tests/mapping.py
+ROS_DOMAIN_ID=171 python3 tests/loop_points.py
+domain=163
+for scenario in good missing mismatch bad timeout slam; do
+    domain=$((domain+1))
+    ROS_DOMAIN_ID=$domain BR_TEST_CASE=$scenario python3 tests/smoke.py
+done

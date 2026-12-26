@@ -1,0 +1,68 @@
+# ===== NavController (全局) =====
+NavController:
+  control_period: 0.05         # 控制周期 [s]
+  arrive_n: 5                  # 到位确认帧数 (所有控制器共用)
+
+# ===== YawBrakeController (ROTATE) =====
+YawBrakeController:
+  ayaw: 0.5                    # 角加速度 [rad/s^2] (制动律 + slew)
+  wz_max: 0.7                  # 最大角速度 [rad/s]
+  yaw_deadband: 0.5            # 朝向死区 [°]
+  wz_dead: 0.2                 # 底盘角速度死区 [rad/s]，低于此值给前进速度补偿，阻止后退
+  vx_comp: 0.1                 # 原地后退前向vx补偿 [m/s]
+
+# ===== YBrakeController (ALIGN LAT) =====
+YBrakeController:
+  a_stop: 0.5        # 横向可执行减速度 [m/s^2] = 实测能力 × 0.7~0.8 (标定!)
+  vy_max: 0.25       # 横移速度上限 [m/s]
+  vy_min: 0.18        # 执行器最小有效速度 (真机实测)
+  slew: 0.5          # 加速度 [m/s^2]
+  y_deadband: 0.06   # 横向死区 (锁存残余 ~0.04m < 0.06, 兼容)
+
+# ===== LosController =====
+LosController:
+  ax: 0.2                      # 线加速度 [m/s^2] (slew + 末端减速 + brake_dist)
+  ayaw: 1.0                    # 角加速度 [rad/s^2] (slew)
+  vx_max: 1.2                  # 巡航速度 [m/s]
+  vx_min: 0.8                  # 横向超差限速 [m/s]
+  wz_max: 0.7                  # 最大角速度 [rad/s]
+  k_steer: 1.0                 # 刚度增益
+  l_min: 0.8                   # 前视下限 [m]
+  l_max: 1.8                   # 前视上限 [m]
+  beta_cap_deg: 60.0           # 切入角限幅 [°]
+  e_deadband: 0.08             # 横向控制死区 [m]
+  k_yaw: 1.5                   # 内环增益
+  slow_yaw_deg: 40.0           # 航向偏差超过 -> vx=0 先转正
+  slow_lat: 0.15               # 横向误差超过 -> 限速 [m]
+  x_deadband: 0.05             # 纵向死区 [m]
+  y_deadband: 0.08             # 横向死区 [m]
+  yaw_deadband: 3.0            # 朝向死区 [°]
+  z_deadband: 0.20             # 高度死区 [m] (机器狗上下楼梯, 到位判定)
+
+# ===== AvoidController =====
+AvoidController:
+  vy_avoid: 0.3                # 避障横移速度 [m/s]
+  avoid_forward_time: 2.0      # 三方全清后直行时长 [s]
+  avoid_safe_dist: 0.6         # 前方障碍安全距离 [m]
+  tf_offset_x: 0.34             # base_link 到雷达 x 偏移 [m]
+
+  lidar_input_topic: /rslidar_points
+  lidar_output_topic: /obstacle_state
+
+  x:
+    min_points: 100
+    x_min: 0.1
+    x_max: 1.0
+    y_min: -0.15
+    y_max: 0.15
+    z_min: -0.2
+    z_max: 0.5
+
+  yaw:
+    min_points: 100
+    x_min: -0.4
+    x_max: 0.1
+    y_min: 0.2
+    y_max: 0.3
+    z_min: -0.2
+    z_max: 0.5

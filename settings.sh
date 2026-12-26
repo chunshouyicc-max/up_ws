@@ -1,0 +1,9 @@
+# 公共默认值。个人覆盖写入 settings.local.sh，不随版本上传。
+SITE=school         # school / test / match
+TEAM=red            # red / blue
+START=ground1       # ground1 / ground2 / l1
+MODE=auto           # auto / slam / localization
+SENSOR=true         # 回放外部点云时设为 false
+CAMERA=false        # D435 仅采集
+ICP_TIMEOUT=5.0     # s
+MAX_ERROR=0.03      # m，场地标定拟合和独立检查各自最大残差
