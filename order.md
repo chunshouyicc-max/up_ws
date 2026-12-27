@@ -1,83 +1,372 @@
-# BR 上位机运行手册
+# BR 上位机实车测试手册
 
-**当前只输出速度预览，不直接驱动底盘。** 所有短命令均在工作空间根目录执行。每个新终端先进入目录。脚本会加载 ROS 环境。
+**当前验收范围是车载采集、定位、规划和速度预览。** 控制器只向 `/br/preview/cmd_vel` 发速度，尚未接通 STM32 行走控制。现场由遥控手操车，观察上位机是否按实际位姿切段、停车并报告到点。不要把预览话题直接接到电机。D435 暂只采集，未提供防跌落保护。
+
+第一次建议在校内红方地面走一圈。用启动格 `red_ground1` 作 A 点，再选三个安全停车点 B、C、D。建图走 **A → B → C → D → A**，导航首测走 **A → B → C**。选点时不要跨坡道、台阶或平台边缘。本文用 `school` 举例，切换场地时，手工命令里的 `maps/school` 也要改。
+
+| 现在要做的事 | 从这里开始 |
+|---|---|
+| 新电脑首次运行 | [构建与离线检查](#setup) |
+| 第一次车载建图到导航 | [现场准备](#prepare) → [建图](#mapping) → [打点和保存](#record) → [标定](#align) → [连边](#graph) → [导航](#nav) |
+| 地图、启动位姿和路线均已准备好 | [启动定位与导航](#nav) |
+| 无图、换场地、搬车重试 | [换场与重试](#retry) |
+| 车不走、锁停、看不到点 | [排查](#trouble) |
+
+## 命令速查
+
+每个新终端先执行 `cd ~/up_ws`。短命令自动加载 ROS 环境。输入 `./run.sh` 可看到当前参数和主菜单，选一次就执行，选 0 退出。**主菜单 3 进入打点子菜单，后文的“选项 1～12”均指子菜单。** 点名、基准和目标列表会动态编号，按屏幕显示的名称选择。
+
+| 主菜单 | 直接运行 | 作用 |
+|---|---|---|
+| 1 | `./run.sh map` | 车载建图，启动 LIO 和 PGO |
+| 2 | `./run.sh nav` | 根据 MODE 启动导航预览 |
+| 3 | `./run.sh points` | 打点、标定、候选点和路线管理 |
+| 4 | `./run.sh save` | 保存当前 PGO 地图和修正后的点 |
+| 5 | `./run.sh status` | 观察定位来源 |
+| 6 | `./run.sh goal` | 发一个目标或取消 |
+| 7 | `./run.sh loc` | 严格使用已有地图，仅定位，不回退 |
+| 8 | `./run.sh link` | TCP 本机回环自测，成功打印 PASS，不连接 BR |
+
+下文的终端 A 运行主进程，终端 B 操作菜单，终端 C 检查数据，终端 D 监听到点反馈。路线中的点名用代码字体标出。需要同时观察多个话题时再开终端。运行原生 ROS 命令的终端先执行 `source env.sh`。持续输出的命令用 Ctrl+C 结束后再执行下一条，别误关 A。
+
+<a id="prepare"></a>
+## 1. 现场准备
+
+### 1.1 配置这次测试
+
+在 B 执行。已有个人配置时直接编辑，保留原值。
 
 ```bash
 cd ~/up_ws
+cp -n settings.sh settings.local.sh
+nano settings.local.sh
 ./run.sh
 ```
 
-## 常用入口
+公共默认值在 [settings.sh](settings.sh)，个人覆盖文件不上传。保存后重新启动脚本才会读取新值。第一次先核对菜单首行，再按 0 退出。
 
-| 操作 | 短命令 | 主菜单 |
+| 变量 | 首测值 | 用途 |
 |---|---|---|
-| 采集地图，启动 MID-360、LIO 和 PGO | `./run.sh map` | 1 |
-| 自动导航预览 | `./run.sh nav` | 2 |
-| 打点、标定、推算、编辑 | `./run.sh points` | 3 |
-| 保存地图和回环修正点 | `./run.sh save` | 4 |
-| 查看选源状态 | `./run.sh status` | 5 |
-| 选择已核验目标或取消 | `./run.sh goal` | 6 |
-| 仅调试已有地图定位，不回退 | `./run.sh loc` | 7 |
-| 本机 TCP 自测 | `./run.sh link` | 8 |
+| SITE | school | 地图目录，可选 school、test、match |
+| TEAM | red | red 或 blue，决定启动位姿键，不自动镜像整张图 |
+| START | ground1 | ground1、ground2 或 l1，区分两个地面格和 L1 重试区 |
+| MODE | auto | auto 优先重定位，slam 强制在线 SLAM，localization 仅定位 |
+| SENSOR | true | 启动 MID-360，使用外部数据时为 false |
+| CAMERA | false | 先单测雷达，true 额外启用 D435 对齐深度流 |
+| ICP_TIMEOUT | 5.0 | 有稳定里程计后等待 ICP 的秒数 |
+| MAX_ERROR | 0.03 | 菜单标定的拟合和检查最大三维残差，米。调试初值，非定位精度承诺 |
 
-### 参数只改一处
+**通过条件**为首行显示正确场地、队色、启动格、模式及传感器。原样保留 `settings.sh` 即可使用默认配置。
 
-默认值见 [settings.sh](settings.sh)。个人参数放在不会上传的 settings.local.sh。以下仅在首次配置时执行，文件已存在则直接编辑。
+### 1.2 查网络、机械安装和保存目录
+
+上电前确认遥控接管和实体停车手段有效，清空测试路线。雷达接有线网，D435 另接 USB 3。首测先禁用其他能向底盘发送运动命令的程序。
 
 ```bash
-cp -n settings.sh settings.local.sh
-nano settings.local.sh
+ip -br -4 addr
+ip route get 192.168.1.3
+ping -c 4 192.168.1.3
+ls -A maps/school
+df -h .
 ```
 
-| 变量 | 默认值 | 选择 |
+- 按仓库的 [MID-360 配置](src/livox_ros_driver2/config/MID360_config.json)，主机地址为 `192.168.1.66`，雷达为 `192.168.1.3`。确认路由走雷达网口、源地址正确。实际 IP 不同时先核对设备和配置。最终以第 2 步持续收到点云和 IMU 为准。
+- [robot.yaml](field/robot.yaml) 暂按雷达光心前移 0.35 m、高 0.70 m、下倾 15°。核对车载刚性安装。若升降会改变雷达与底盘的相对位置，先固定机构，动态外参未接通前不做升降导航。
+- 新图保存目录应为空。若已有文件，先归档整套地图或切换到空的 SITE。已有地图直接导航时保留原目录。确认磁盘有足够空间同时存放 PCD 和关键帧。
+
+### 1.3 录入已知启动位姿
+
+`field` 原点为完整场地理论中心的地面投影。+X 从红方指向蓝方，+Y 指向图纸北方，+Z 向上。车头朝 +X、+Y、−X、−Y 时 yaw 分别为 0°、90°、180°、−90°。位置取底盘中心在支撑面上的投影。地面、L1、L2 的标称 Z 分别为 0、0.6、0.9 m。
+
+1. 在 A 点固定车身，实测相对场地基准的底盘中心和车头方向。记录摆放标记，后续每次复位都要能重现。
+2. B 执行 `./run.sh points`，核对显示的启动位为 `red_ground1`。选 **9 录入启动位姿**，按空格输入 `x y z yaw`。前三项用米，航向用度。核对回显后输入大写 `SAVE`，按 0 退出。
+3. 执行 `cat field/start_poses.yaml`，确认对应键有六个值，依次是 XYZ、Roll、Pitch、Yaw。菜单将前两个角设为零，航向转为弧度。朝北应约为 1.5708。
+
+**注意**，9 保存的是已知的 field 先验。第 3 步还要用 1 记录同名实测停车点，随后用 7 导入导航图。单独录启动位姿不会创建导航节点。
+
+<a id="mapping"></a>
+## 2. 启动建图并验收传感器
+
+终端 A 执行，保持 BR 静止数秒。不要同时运行 nav、loc 或另一份雷达驱动。
+
+```bash
+./run.sh map
+```
+
+终端 C 依次执行以下检查。查看频率或 TF 时观察数秒，按 Ctrl+C 结束单项观察。
+
+```bash
+source env.sh
+ros2 node list
+ros2 topic hz /livox/lidar
+ros2 topic hz /livox/imu
+ros2 topic echo /livox/imu --once --field linear_acceleration
+ros2 topic hz /fastlio2/lio_odom
+ros2 run tf2_ros tf2_echo map base_link
+```
+
+| 检查 | 通过条件 | 不通过先查 |
 |---|---|---|
-| SITE | school | school、test、match。对应 maps 下各自目录 |
-| TEAM | red | red、blue |
-| START | ground1 | ground1、ground2、l1 |
-| MODE | auto | auto 优先重定位，slam 强制在线建图导航，localization 仅定位 |
-| SENSOR | true | true 启动 MID-360，false 使用外部传感器话题 |
-| CAMERA | false | true 同时启动 D435 对齐深度流。未接入避障 |
-| ICP_TIMEOUT | 5.0 | 启动等待秒数 |
-| MAX_ERROR | 0.03 | 标定拟合与独立检查最大残差，米，须实测调整 |
+| 进程 | 驱动、lio_node、pgo_node 在运行，没有重复实例 | 环境加载、旧进程、传感器开关 |
+| 传感器 | 默认点云约 10 Hz、IMU 约 200 Hz，连续更新 | 网口、IP、供电、点云是否为 Livox CustomMsg |
+| IMU | 静止三轴模长在换算后接近 9.81 m/s²，无持续 `IMU initialization rejected` | [lio.yaml](src/FASTLIO2_ROS2/fastlio2/config/lio.yaml) 中原始模长约 1 用 `imu_acc_scale: 9.81`，约 9.81 用 `1.0`。修改后重启 |
+| 里程计和 TF | 时间戳推进，静止无明显漂移，缓慢移动时方向连续 | 静止初始化、点云时间戳、安装外参 |
 
-检查 [MID-360 网络配置](src/livox_ros_driver2/config/MID360_config.json)、[底盘外参](field/robot.yaml) 和 [IMU 单位](src/FASTLIO2_ROS2/fastlio2/config/lio.yaml)。当前假设雷达固定在车头前方 0.35 m、高 0.70 m、下倾 15°。若雷达随机构升降，必须另接动态外参。静止 IMU 模长约 1 时乘 9.81，已为 m/s² 时将 imu_acc_scale 设为 1.0。切换场地或模式前先结束旧进程，避免同名节点同时运行。
+建图 TF 为 `map → odom → body → base_link`。此时还没有 `field → map`，不要拿 map 的 XYZ 直接与启动位姿比较。
 
-## 第一次建图与打点
+可选执行 `rviz2`，Fixed Frame 设为 `map`。添加 TF、PointCloud2 的 `/fastlio2/world_cloud` 和 `/fastlio2/body_cloud`、Path 的 `/fastlio2/lio_path`、MarkerArray 的 `/pgo/loop_markers`。运动时检查墙面和平台有没有明显重影。前端点云累积显示仅用于观察，标定用最终保存的 PCD。
 
-1. 终端 A 运行 `./run.sh map`，启动时静止。终端 B 打开 `./run.sh points`。本节的编号是**打点子菜单**编号。
-2. 将 BR 停在一个操作位，保持约 1 秒。选 1，按编号选择接货、登台、建塔、启动位或自定义目标。每次必须看到确认。少于四帧、窗口短于 0.28 秒、最新帧过期、位移超过 2.5 cm 或转角超过约 2° 时拒绝。选 2 查列表，3 删除，0 离开菜单。关闭菜单仍保留当前 PGO 进程中的点。
-3. 回到熟悉区域，确认回环后停车。子菜单 4 或 `./run.sh save` 保存，成功后再 Ctrl+C 停止建图。要求目标目录为空。旧图仍需保留时，先改 SITE 或手动归档旧目录。保存文件见下表。
-4. 手持扫图时系统没有真实底盘参考点，只能用固定几何做标定。不能把手持姿态当作机器人停车姿态。
-5. PGO 默认时间间隔严格大于 60 秒，短路线可能没有回环。保存使用当时已完成的优化，检查 waypoints.yaml 的 loop_count。保存后继续运行的回环、离线 HBA 不会回写旧文件。
+<a id="record"></a>
+## 3. 车载打点、回环和保存
 
-| 文件 | 用途 |
+A 保持运行。B 执行 `./run.sh points`，按下表操作。尽量让车停在真实作业位置并对准作业朝向。
+
+| 顺序 | 打点子菜单和输入 | 成功标志 |
+|---|---|---|
+| 起点 A | 1 → 选择与第 1 步完全同名的 `red_ground1` | B 显示“已确认，当前点位”，A 打印 `Recorded red_ground1 with … scans` |
+| B、C、D | 遥控至每一点，停稳约 1 秒，1 → 自定义 → 分别输入 B、C、D | 2 查看列表，包含四个互不重复的名称 |
+| 纠错 | 3 → 选错误点 → 输入 `DELETE`，停稳后重新记录 | 2 核对旧点已移除或新点已加入 |
+| 记录通道 | 在转角、避障绕行点和操作点增设节点，可选 `L1_pick` 等预设 | 每段可直达，朝向符合预期，楼层正确 |
+
+打点采用最多 0.60 s 的最近窗口，至少 4 帧、跨度至少 0.28 s，帧间隔不超过 0.22 s。相对最新帧移动超过 2.5 cm、旋转超过约 2°、数据过期或重名时拒绝。未收到确认先选 2，避免重复提交。退出菜单不丢在录点，**退出建图进程会丢失未保存的点**。
+
+### 3.1 走完闭环
+
+沿 A → B → C → D → A 的已确认安全路线遥控。保持运动平稳，尽量重复观察相同固定结构。若后续要标定 L2，需要在同一张连续地图中实际观测到相应特征。不要为了看全平台冒险接近边缘，也不要在建图中搬车跨层。只做地面首测时，可直接采用第 4 步的同名停车点方法。
+
+[回环配置](src/FASTLIO2_ROS2/pgo/config/pgo.yaml) 要求候选时间差**超过 60 秒**、搜索半径 1 m，还要有新关键帧且通过 ICP。仅原地等够时间不保证回环。观察 RViz 回环标记，回到起点停车并等待优化稳定，记录实际返回偏差。
+
+### 3.2 保存并检查文件
+
+B 选 **4 保存地图**，或退出打点菜单执行 `./run.sh save`，二选一。保持 A 运行，在终端 C 执行下列检查。
+
+```bash
+ls -lh maps/school/{map.pcd,poses.txt,waypoints.yaml}
+wc -l maps/school/poses.txt
+find maps/school/patches -name '*.pcd' | wc -l
+python3 - <<'PY'
+import yaml
+from pathlib import Path
+d = yaml.safe_load(Path('maps/school/waypoints.yaml').read_text())
+print('坐标系', d['frame'], '回环数', d['loop_count'])
+for name, point in d['points'].items():
+    print(name, '关键帧', point['keyframe'], 'XYZ', [r[3] for r in point['map_from_base'][:3]])
+PY
+```
+
+**通过条件**为保存服务返回成功，三个文件非空，位姿行数与关键帧 PCD 数量相同且大于零，四个点名齐全，坐标系为 map。若 `loop_count` 为 0，说明保存成功但尚未验证回环修正。若需补扫，保留 A 进程，另行归档这次输出后再保存。目录非空时脚本拒绝覆盖。
+
+确认无误后，B 按 0 退出菜单，A 按 Ctrl+C 停止建图。每个点都保留了相对关键帧的 `key_from_base`。保存时用该关键帧当时的优化位姿计算 `map_from_base`，与地图采用同一批位姿。之后的回环或离线 HBA 不会自动回写已保存文件。
+
+<a id="align"></a>
+## 4. 标定 field 并换算全部目标
+
+B 执行 `./run.sh points`。先核对当前地图目录。每次只选择下面一种标定方法。地图应已按重力对齐，算法求 XY、Z 平移和偏航，不做缩放。地面倾斜、局部重影或搭建偏差过大时先查原图。
+
+### 4.1 首选菜单 5，两点拟合加独立检查
+
+下表两种基准都可用于菜单 5。第一次只有地面路线时优先用同名停车位。所有检查点都要独立实测，不能用本轮拟合结果回填。
+
+| 基准 | 需要提前准备的内容 | 选中后怎么输入 |
+|---|---|---|
+| 停车位 | 第 3 步已打点。现场独立测出 B、C 在 field 中的底盘中心和朝向，分别用 **11 添加已知目标** → 输入同名 → 输入 `x y z yaw度` → `SAVE`。A 已通过 9 录入 | 选择“停车位 red_ground1”等，程序自动读取回环修正后的 map 坐标。菜单 5 仅用位置 |
+| 固定几何 | C 执行 `pcl_viewer maps/school/map.pcd`。可尝试 Shift + 鼠标左键拾取，确认终端确实返回 XYZ。优先用两条边拟合出的交点，当前菜单不自动提取角点 | 选 [catalog.yaml](field/catalog.yaml) 中的特征，输入同一点的 `map X Y Z`。选“自定义基准”则先输 field XYZ，再输 map XYZ |
+
+1. 选 **5**。地面示例前两个拟合点选 `red_ground1` 和 `C`，第三个检查点选 `B`。若使用 L2，依次选 `L2_NW`、`L2_SE`、`L2_NE`。三者理论坐标依次为 (−1.5, 1.5, 0.9)、(1.5, −1.5, 0.9)、(1.5, 1.5, 0.9) m。输入框里填 PCD 中的实测值，不能照抄理论值。
+2. 选两个尽量远的点，map 和 field 内的水平基线均至少 1 m。第三点不共线，与拟合点水平距离至少 5 cm。角点统一取平台上表面。若使用中央基座，取顶部中心轴，不能用圆柱侧面。先用现场北向和红蓝侧区分对称角点。
+3. 提示“再加一个检查点”时输入 `y` 可继续，加一个远离拟合区的固定点更容易发现地图形变。按回车结束。
+4. 看 `field_from_map`、拟合最大误差、检查最大误差。两种误差都必须小于等于 `MAX_ERROR`，默认 0.03 m。核对坐标轴和角点身份后输入 `SAVE`。若拒绝，检查单位、点名、角点高度、基线和地图质量，重新选 5。
+
+**通过条件**为出现 `alignment.yaml` 和 `points.csv`，有目标时还应看到“已推算”及数量。若标定通过但生成候选失败，先检查同名模板冲突，再用 6 重新计算。三点误差小只能验证这些对应点，不能排除整组角点错转了 90°。
+
+### 4.2 备选菜单 12，一个完整位姿加远点检查
+
+适用于工装固定了朝向的水平停车位。选 **12** → 选择既有实测记录又有已知 field 位姿的同名停车点 → 选距该点水平至少 1 m 的独立几何特征 → 输入该特征在 map 的 XYZ → 检查残差后输入 `SAVE`。本方法使用停车位朝向，人工摆放角度不可靠时用 5。
+
+**通过条件**为 `alignment.yaml` 含 `anchor`、`check_ref` 和合格的 `check_max_m`。菜单 12 不生成新的 points.csv。两种方法都把标定与 map.pcd 的 SHA-256 绑定。
+
+### 4.3 检查换算和候选点
+
+按 0 退出菜单后可在终端 C 查看当前结果。若没有候选目标，先按下表录入模板并选 6，再运行检查。换场时手工替换下方目录。
+
+```bash
+python3 - <<'PY'
+from pathlib import Path
+import hashlib, json, yaml
+folder = Path('maps/school')
+a = yaml.safe_load((folder/'alignment.yaml').read_text())
+with (folder/'map.pcd').open('rb') as f:
+    assert hashlib.file_digest(f,'sha256').hexdigest() == a['map_sha256'], '地图指纹不匹配'
+print('field_from_map', a['field_from_map'], '检查最大误差(m)', a['check_max_m'])
+c = json.loads((folder/'candidates.json').read_text())
+assert c['map_sha256'] == a['map_sha256'], '候选与地图不符'
+for name, item in c['targets'].items():
+    print(name, item['source'], item['field']['position'], item.get('measured_field',{}).get('position'))
+PY
+```
+
+确认启动点、检查点和 D 的位置落在实际区域，向前移动时坐标方向正确。
+
+B 重新打开 `./run.sh points`，按需求选择。
+
+| 子菜单 | 操作 | 成功标志 |
+|---|---|---|
+| 11 添加已知目标 | 输入名称、底盘 `x y z yaw度`，确认 `SAVE` | `field/catalog.yaml` 的 targets 增加目标 |
+| 10 生成四个建塔操作位 | 输入西北塔中心至底盘中心的实测距离（米）和车头朝塔心的 yaw（度），核对后 `SAVE` | 出现四个 `L2_*_work`。只在机构适合对称操作时采用，检查车体边缘和机械臂可达性 |
+| 6 推算全部目标 | 改模板后重新运行 | 输出每个目标的 field、map 位姿及 `candidates.json` 路径。角度输出为弧度 |
+
+已有 field 目标通过逆变换换算到 map，实测点通过正变换进入 field。同名时保留已有目标，把测得的值列为 `measured_field` 供比较。只有启动先验且没有实测记录时，启动键不会自动成为候选。少量参考点只能确定坐标变换，无法推断未定义的停车点或通行边。
+
+<a id="graph"></a>
+## 5. 导入节点，建立一条可测试路线
+
+在打点菜单依次操作。先遥控验证每段直线及反向都能安全通行，转角需留足原地旋转空间。
+
+1. 选 **7 导入候选节点** → 选 `red_ground1` → 核对位置朝向 → 输入 `ADD`。再分别选 7 导入 B、C、D。只显示尚未导入的候选，**每导入一个点，后面的编号就可能改变**。
+2. 选 **8 核验连边** → 选 `red_ground1` 和 B → 双向实测后输入 `VERIFIED`。再连接 B 和 C。首测先保留这条唯一的 A → B → C 路线。要闭合导航图时再连 C ↔ D、D ↔ A，之后规划器可能改走另一侧。
+3. 按 0 退出，执行下列检查。已有数据的改写会保留备份。节点和边由各场地共用，编辑后重新启动导航。
+
+```bash
+python3 -m json.tool field/topology_map.json
+cat field/start_poses.yaml
+```
+
+**通过条件**为 `nodes` 中有预期目标且姿态正确，`edges` 中起终点名称正确、代价为正、所有边均为 `verified: true`，从启动处确有路线通往 C。菜单拒绝水平距离小于 1 cm 或高度差大于 12 cm 的连边。孤立节点可能出现在目标菜单里，但从其他节点无法到达。
+
+还可以用下方命令在启动前检查首测路线。这里从已知启动点模拟查询，不发目标、不启动车辆。L1 示例把 python3 命令中的两个名称改成 `red_l1` 和 `L1_pick`。
+
+```bash
+source env.sh
+python3 - red_ground1 C <<'PYROUTE'
+import sys, yaml
+from pathlib import Path
+from geometry_msgs.msg import PoseStamped
+from multi_robot_navigation.topology.topology_graph_data import TopologyGraphData
+from multi_robot_navigation.topology.topology_planner import TopologyPlanner
+start, goal = sys.argv[1:]
+x, y, z = yaml.safe_load(Path('field/start_poses.yaml').read_text())[start][:3]
+pose = PoseStamped()
+pose.pose.position.x, pose.pose.position.y, pose.pose.position.z = map(float, (x,y,z))
+graph = TopologyGraphData(str(Path('field/topology_map.json').resolve()), read_only=True)
+path, names = TopologyPlanner(graph, 'field').plan(goal, pose)
+if not names:
+    raise SystemExit('无可用路径，请查同层节点、入口距离和连边')
+print(' → '.join([start] + names))
+PYROUTE
+```
+
+首测仅有两条边时应输出 `red_ground1 → B → C → C`。最后一个 C 用于原地对准。若出现意外节点，复查边的名称和代价；此检查不验证物理通行性。
+
+当前只支持同层导航。地面到 L1、L1 到 L2 仍需单独的机械动作与反馈。不要把跨层动作画成普通直线。若首测 L1，改为 `START=l1`，用 9 录入 `red_l1`，在同一层按第 3～5 步建立 `red_l1 ↔ L1_west_02 ↔ L1_west_01 ↔ L1_pick`。
+
+<a id="nav"></a>
+## 6. 从启动位姿到指定目标
+
+### 6.1 放车、选源、查位姿
+
+停止全部旧建图或定位进程。将车按第 1 步标记摆回 A，核对朝向，保持静止。A 执行以下命令并保持运行。
+
+```bash
+./run.sh nav
+```
+
+B 执行 `./run.sh status`。看到选源结果后用 Ctrl+C 退出观察，保留 A。
+
+| 状态 | 含义和下一步 |
 |---|---|
-| map.pcd | 全局优化点云 |
-| patches/、poses.txt | 关键帧和优化后位姿 |
-| waypoints.yaml | 关键帧号、时间、相对底盘变换及当前地图坐标 |
-| alignment.yaml | 标定矩阵及绑定的 PCD 指纹 |
-| candidates.json | 现场推算的 field 和 map 候选，已有同名实测时另列 measured_field |
-| field_points.json | 旧 CSV 标定入口输出的实测节点，无连接边 |
+| waiting | 等至少 3 帧新鲜里程计，跨度至少 0.15 秒。长时间等待先查第 2 步的话题和时间戳 |
+| localization | 已接受两次 ICP 并通过启动位姿检查。用独立地标检查是否对到了正确半场 |
+| slam | 当前使用固定起点和在线 PGO。若本轮要测重定位，记录回退原因，不能将其计作重定位成功 |
+| blocked | 初始化移动超过 5 cm 或 4°、跟踪失效等。查 A 的具体日志，重新摆车启动 |
 
-## 用少量点推整场目标
+C 执行以下命令逐条检查。定位 TF 链为 `field → map → odom → body → base_link`，body 是 IMU。
 
-前提是已在校内整理好 field 目标或已知相对尺寸。坐标 X 指向蓝方，Y 指图纸北方，Z 向上，原点在理论场地中心地面投影。field 下用底盘参考点，位置单位米，菜单输入航向为度，文件中角度为弧度。
+```bash
+source env.sh
+ros2 run tf2_ros tf2_echo field base_link
+ros2 topic echo /br/planner_ready --once
+ros2 topic echo /br/controller_ready --once
+```
 
-- **整理校内模板**。子菜单 9 输入所选队色、启动格的实测底盘位姿。每个启动位置分别录入。11 添加已知操作位。10 输入西北塔中心到停车中心的距离及车头朝向塔心的 yaw，按南北、东西反射生成四个候选。仅适用于结构对称且车头朝塔的操作方式。先检查边缘余量、机械臂可达性和障碍。理论尺寸见 [catalog.yaml](field/catalog.yaml)。
-- **换场地**。已有新 PCD 时选 5，输入两个相距至少 1 m 的拟合点和至少一个不共线独立检查点。可选标称 L2 角点并输入其地图坐标，也可选择有同名记录的实测停车位，自动读取回环后的坐标。菜单不会把平台角点当作停车位。选点时角点为上表面角点；中央基座顶部需用中心轴定位。每轮按屏幕实时编号选取，不要背序号。
-- **已有定位工装时**。12 选一个同名停车位，利用其已知朝向与位置求变换，再用一米之外的独立点校验。人工大致摆放优先选 5。两种方法都要求已经重力对齐，只求偏航和平移，不缩放。
-- **导出**。检查误差并输入 SAVE 后自动换算。6 可重新生成全部目标。7 导入选中的候选，8 在确认实际双向通行后连接同层节点。改写前会备份旧文件。载入新图前重启导航。禁止把校内未验证区域直接当作可通行边。
+**通过条件**为位姿持续更新，XY、支撑面高度、车头方向符合现场，两项就绪均显示 `data: true`。在在线 SLAM 模式下，起点读数来自输入先验。遥控短距离移动至已知地标再返回，核对位移、方向和高度，避免仅凭起点吻合判断成功。规划要求车辆距同层节点或已验证线段不超过 12 cm。
 
-## 导航与重试
+### 6.2 先监听，再发目标
 
-1. 检查 field/start_poses.yaml 与 field/topology_map.json。首次运行它们为空，需填入真实数据。无图模式也要有启动位姿和已验证路线。
-2. 机器人放在指定位置，保持静止。终端 A 执行 `./run.sh nav`。终端 B 执行 `./run.sh status`。waiting 等待，localization 为已有地图，slam 为在线 PGO，blocked 需要检查后重新初始化。
-3. 终端 C 执行 `./run.sh goal`。菜单会检查规划、控制就绪。输入 1 取消，其他编号按列表选择。速度只发往 /br/preview/cmd_vel。
-4. 短暂占道时先停车等待，2 秒内连续 3 帧清空自动继续原段。车身边界障碍、持续占道、定位过期或位姿突变锁停后，先核查现场，再下发新目标。搬回重试区前停止旧任务、退出导航并选择新 START。不要在行驶中重设原点。
+C 观察速度。另开终端 D，先进入工作空间并监听本次任务完成话题，避免错过一次性消息。
 
-## 构建和自测
+```bash
+# C
+source env.sh
+ros2 topic echo /br/preview/cmd_vel
+```
 
-本机已建好。新电脑先准备 Ubuntu 24.04、ROS 2 Jazzy、colcon、Livox SDK2、PCL、Eigen、yaml-cpp、Boost、TBB、ROS 消息与驱动依赖、Python NumPy、SciPy、PyYAML、NetworkX、pytest。D435 另需 realsense2_camera。prepare 脚本依赖 Git 和已配置 Jazzy 的 APT，下载 Sophus 和 GTSAM 到 .deps，不修改系统。GTSAM、地图、日志和构建产物不随 Git 上传。
+```bash
+# D
+cd ~/up_ws
+source env.sh
+ros2 topic echo /navigation_complete
+```
+
+B 执行 `./run.sh goal`（主菜单 6）。从动态列表选择 **C**，L1 示例选择 **L1_pick**。目标菜单的 1 是取消导航。程序最多等 6 秒确认规划和控制均就绪，然后向 `/nav_goal_name` 发送一次。若提示“未发目标”，先排查就绪状态。
+
+| 现场观察 | 怎样判断通过 |
+|---|---|
+| A 收到任务 | 看到目标名称、规划路径和“发送段”。目标命令退出只代表发令过程结束 |
+| 路径 | 需要核对整条路线时，在发目标前另开已加载环境的终端运行 `ros2 topic echo /global_plan --once`。路径坐标系应为 field，中途经过 B，末端重复位姿用于最后转向 |
+| 控制 | A 出现 ROTATE、LOS，必要时 ALIGN。C 的 linear.x、linear.y 单位 m/s，angular.z 单位 rad/s，正方向为前、左、逆时针。检查速度方向和停车趋势 |
+| 同层跟随 | 遥控手按已核实的路段低速移动车辆，观察 A 是否按顺序切段。原地不动超过 10 秒可能锁停。速度输出仅供对照 |
+| 到点 | A 显示“导航完成”及本次目标名，D 收到对应的 `data: C` 或 `data: L1_pick`，C 最后收到零速度。独立量测底盘实际停车误差和航向，区分软件完成与真实精度 |
+
+**取消**时在 B 再执行 `./run.sh goal` → 1，检查 A 的取消或停止日志和 C 的零速度。遥控手独立停车，勿依赖预览指令制动。结束测试先停稳车辆，再按 Ctrl+C 关闭 A 和其他观察终端。
+
+<a id="retry"></a>
+## 7. 换场、重试与对照测试
+
+更改参数用 `nano settings.local.sh`。每次先停稳、结束旧任务和进程，重新运行菜单核对首行。仅修改文件不会改变已运行的节点。
+
+| 场景 | 操作 | 预期结果 |
+|---|---|---|
+| 只验已有地图 | 有已标定的 PCD 和实测启动位时执行 `./run.sh loc`，另开终端执行 `./run.sh status` | 应为 localization。缺文件可能在启动时直接报错，匹配失败不回退，不启动控制器。退出 loc 后才能启动 nav |
+| 无赛前图 | 设 `MODE=slam`，从固定位置运行 `./run.sh nav`，按第 6 步选目标 | status 显示 slam。无需 PCD，但必须有正确启动位姿及已验证同层路线 |
+| 调试场有图 | 设 `SITE=test`、`MODE=auto`，运行 `./run.sh nav` | 检查是否为 localization，并实测地标。地图文件指纹不能证明两个实体赛场相同 |
+| 正式场能扫图 | 设 `SITE=match`，按第 2～4 步保存并标定，选 6 检查已知目标，再核验第 5 步的关键路段 | `maps/match` 中的地图、标定和候选一致。一般不必重打全部 field 目标 |
+| 自动回退 | 保持 `MODE=auto`，运行 `./run.sh nav` | 地图缺失、指纹不符、地图加载或 ICP 失败、超时时，检查 A 中原因及 status 的 slam。LIO 无有效数据时不得发车 |
+| 搬车重试 | 先取消并停稳，关闭 A。改 `TEAM` 和 `START`，核实对应键及同层图。放车静止，重新执行第 6 步 | 重新选源且两项就绪均为 true，核对实际位置后重新发目标。行驶中丢定位不会自动把当前位置设为启动点 |
+
+若采用手持建图，用固定几何特征标定。手持时的 base_link 由车载外参推算，不能直接当停车目标。装回 BR 后从真实启动位验证重定位与定位连续性。
+
+### 建议的首轮验收记录
+
+用同一条路线、同一启动标记分别跑 auto 和 slam。记录实际选源、回环数、初始化耗时、B 和 C 点的独立平面误差与航向误差、回到 A 的偏差、锁停次数与原因。每次失败也记录。闭合距离只描述起终点一致性，不能代表全程精度。
+
+<a id="trouble"></a>
+## 8. 故障与锁停排查
+
+| 现象 | 处理及恢复判据 |
+|---|---|
+| 车载打点无确认 | 检查 A 的 PGO 进程、`ros2 service list` 中的 `/pgo/waypoint` 和第 2 步里程计。选 2 查重，静止约一秒后再记录 |
+| 保存提示 `Refusing to overwrite` | 当前目录非空。不要退出 A，先确认并归档已有整套文件，再在空目录重试。不要删除未保存的工作 |
+| 标定无可选停车位 | 检查 `waypoints.yaml` 点名能否和启动位、模板或拓扑节点逐字匹配。手持地图改选固定几何 |
+| 目标不可选、空路径或无位姿 | 查第 5 步的 ADD、VERIFIED、同层、连通性及 12 cm 接入范围。核对第 6 步两项就绪，改图后重启 |
+| 短暂占道 | 先输出零速度，2 秒内连续 3 个不同时间戳的点云确认原轨迹清空才继续。人工暂停不会自动解除 |
+| 持续占道或车身命中 | 等待满 2 秒或车身范围有点时锁停。查 base_link 下最近命中点 XY、侧边、距中心距离、框内点数和点云年龄。正方形车身按半边长判断，自身结构也可能被扫到 |
+| TF 或点云过期 | 看 `[锁停]` 的数据年龄，允许 −50～350 ms。用下方命令逐段查，map → odom 为全局修正，odom → body 为前端。若两者均旧，回查雷达和 IMU。静态 TF 只需确认存在且外参正确 |
+| 位姿突变 | 比较参考与当前 XYZ、Yaw 和时间间隔。水平位移超过 0.35 m、高差超过 0.18 m 或最短航向差超过 20° 时锁停。参考位姿取自运动进展检查，可能早于上一帧 |
+| 10 秒无明显运动 | 查看遥控手是否实际移车，核对 TF 是否跟着更新。上位机不会自行驱动车辆 |
+
+```bash
+source env.sh
+ros2 run tf2_ros tf2_echo map odom
+ros2 run tf2_ros tf2_echo odom body
+ros2 topic hz /fastlio2/body_cloud
+```
+
+导航终端 A 每次锁停先发零速度，再打印一次 `[锁停]`，包含路径段标识、模式和最近有效 field 位姿。逐段 TF 年龄为再次查询时的快照。确认清障、位姿和时间戳正常后重新发目标。若状态为 blocked，按第 7 步重新初始化。详细限制见[工程说明](docs/engineering.md)。
+
+<a id="setup"></a>
+## 附录 A　构建与离线检查
+
+本机已有构建时可直接从第 1 步开始。新电脑需先准备 Ubuntu 24.04、ROS 2 Jazzy、colcon、Livox SDK2、PCL、Eigen、yaml-cpp、Boost、TBB、ROS 消息与驱动依赖、Python NumPy、SciPy、PyYAML、NetworkX、pytest。D435 另需 realsense2_camera，查看点云需 PCL 工具。准备脚本依赖 Git 和已配置 Jazzy 的 APT，将 Sophus、GTSAM 放进 .deps。地图、日志、个人设置、构建产物不随 Git 上传。
 
 ```bash
 cd ~/up_ws
@@ -86,29 +375,15 @@ cd ~/up_ws
 ./verify.sh
 ```
 
-验证使用本机 ROS 域 162～169、171，确保这些域空闲。测试不启动传感器或实体底盘。只有手动调试 ROS 工具才需要加载 env.sh，每条 echo 命令可用 Ctrl+C 结束。
+构建汇总应显示 8 个包完成且无失败。离线验证使用本机 ROS 域 162～169、171，确保空闲。检查 pytest 全部通过、TCP 自测、模拟建图、回环打点和 6 种启动场景均打印 PASS。断流测试主动触发锁停日志，需结合最终测试结果判断。测试不启动实际传感器或底盘。
 
-```bash
-source env.sh
-ros2 run tf2_ros tf2_echo field base_link
-ros2 topic echo /br/preview/cmd_vel
-ros2 topic echo /br/planner_ready
-ros2 topic echo /br/controller_ready
-ros2 topic hz /livox/lidar
-ros2 topic hz /livox/imu
-```
+## 附录 B　CSV 标定备用入口
 
-CSV 标定备用入口，仅在没有 alignment.yaml 时使用。复制 [列格式示例](field/points.example.csv) 后换成真实测量值。示例是合成数据，不能用于实车。默认示例为 school。
+仅在地图目录没有 alignment.yaml 时用此入口。参照[列格式](field/points.example.csv)创建 `field/points.csv`，示例为合成数字，不可直接用于现场。每行依次填角色、map XYZ、field XYZ，单位米。至少两行 fit 和一行独立 check，按第 4 步自行核对基线和检查点。命令行参数独立于菜单的 SITE 与 MAX_ERROR。
 
 ```bash
 source env.sh
 ros2 run br_bringup calibrate maps/school field/points.csv --max-error 0.03
 ```
 
-## 锁停时看哪里
-
-在导航预览终端查找 `[锁停]`。控制器先发布零速度，每次锁停只报一次，随后保持零速度。日志带当前路径段的发送标识、运动模式和该段最近一次有效的 field 位姿。尚无有效位姿时显示“暂无”。
-
-- 车身范围命中时，查看最近命中点在 base_link 中的 X、Y（前正、左正，单位米）、最近侧边、距中心距离、框内点数和点云年龄。判定使用正方形边界，距离只用于说明位置。命中点可能来自自身结构，不能仅凭点数判断实物类别。
-- TF 异常时，查看 field → base_link 查询报错或数据年龄。map → odom 对应全局修正，odom → body 对应前端里程计。逐段年龄是锁停时再次查询的快照，静态 TF 只报告查询失败。两段都旧时应结合传感器话题进一步排查。
-- 位姿突变时，查看参考位姿、当前位姿、间隔及超过阈值的水平距离、高差或最短航向差。参考位姿来自控制器的运动进展检查，可能早于上一帧。
+确认输出 `fit max`、`check max` 合格且生成 alignment.yaml。有 waypoints.yaml 时还会导出只含实测节点、边集为空的 field_points.json。需要模板与实测对照时再运行 `./run.sh points` 选 6。
