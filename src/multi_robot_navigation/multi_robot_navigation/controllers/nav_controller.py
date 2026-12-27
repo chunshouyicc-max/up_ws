@@ -15,7 +15,7 @@ import time
 import numpy as np
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs_py.point_cloud2 import read_points_numpy
-from multi_robot_navigation.core.sweep import project, blocked
+from multi_robot_navigation.core.sweep import project, blocked, ObstacleWait, inside_body, body_detail
 
 import rclpy
 from rclpy.node import Node
@@ -155,11 +155,15 @@ class NavController(Node):
 
         self.guard = self.declare_parameter("cloud_guard",False).value
         self.cloud_time = None
+        self._tf_error = ""
+        self._last_pose = None
+        self._cloud_error = "尚未收到点云"
         if self.guard:
             values = self.declare_parameter("base_from_imu",np.eye(4).flatten().tolist()).value
             self.base_from_imu = np.array(values).reshape(4,4)
             self.create_subscription(PointCloud2, "/fastlio2/body_cloud", self.cloud_cb, 1)
         self._progress = None
+        self._wait = ObstacleWait()
         self._fault = False
         self.create_timer(self.dt, self.control_loop)
         if self.global_frame == 'field':
@@ -182,7 +186,9 @@ class NavController(Node):
             self.get_logger().warn("⚠️ 导航中, 忽略新路径")
             return
 
+        self._wait = ObstacleWait()
         self._fault = False
+        self._last_pose = None
         self._progress = None
         n = len(msg.poses)
 
@@ -324,14 +330,35 @@ class NavController(Node):
         self.yaw_ctrl.reset()
         self.y_ctrl.reset()
 
+    @staticmethod
+    def _position_text(pose):
+        x, y, z, yaw = pose
+        return f"({x:+.3f},{y:+.3f},{z:+.3f}) m yaw={math.degrees(yaw):+.2f}°"
+
+    def _tf_links(self):
+        details = []
+        for parent,child in [('field','map'),('map','odom'),('odom','body'),('body','base_link')]:
+            try:
+                t = self.tf_buffer.lookup_transform(parent,child,rclpy.time.Time())
+                if child in ('odom','body'):
+                    age = (self.get_clock().now()-rclpy.time.Time.from_msg(t.header.stamp)).nanoseconds
+                    details.append(f"{parent}→{child}={age/1e6:.1f} ms")
+            except Exception as exc:
+                details.append(f"{parent}→{child} 查询失败({type(exc).__name__})")
+        return " ".join(details)
+
     def _get_pose(self):
+        self._tf_error = ""
         try:
             t = self.tf_buffer.lookup_transform(
                 self.global_frame, "base_link", rclpy.time.Time())
             age = (self.get_clock().now() - rclpy.time.Time.from_msg(t.header.stamp)).nanoseconds * 1e-9
             if self.tf_timeout > 0 and not -0.05 <= age <= self.tf_timeout:
+                self._tf_error = (f"TF {'超时' if age>0 else '时间戳超前'} age={age*1000:.1f} ms "
+                                  f"允许=[-50,{self.tf_timeout*1000:.0f}] ms")
                 return None
-        except Exception:
+        except Exception as exc:
+            self._tf_error = f"TF 查询失败 {type(exc).__name__} {exc}"
             return None
         p = t.transform.translation
         yaw = quaternion_to_yaw(t.transform.rotation)
@@ -347,7 +374,8 @@ class NavController(Node):
 
         pose = self._get_pose()
         if pose is None or not all(map(math.isfinite, pose)):
-            self._hold("定位过期或无效")
+            detail = self._tf_error or f"无效位姿 {pose}"
+            self._hold(f"定位异常 {self.global_frame}→base_link {detail}", self._tf_links)
             return
         if self.global_frame == 'field':
             x,y,z,yaw = pose
@@ -357,7 +385,16 @@ class NavController(Node):
                 moved = math.hypot(x-px,y-py)
                 angle = abs(norm_angle(yaw-pa))
                 if moved > .35 or abs(z-pz) > .18 or angle > math.radians(20):
-                    self._hold("位姿突变")
+                    triggers = []
+                    if moved > .35:
+                        triggers.append(f"ΔXY={moved:.4f} m > 0.35 m")
+                    if abs(z-pz) > .18:
+                        triggers.append(f"|ΔZ|={abs(z-pz):.4f} m > 0.18 m")
+                    if angle > math.radians(20):
+                        triggers.append(f"|Δyaw|={math.degrees(angle):.3f}° > 20°")
+                    self._hold(f"位姿突变 {'，'.join(triggers)} "
+                               f"参考={self._position_text((px,py,pz,pa))} "
+                               f"当前={self._position_text(pose)} 间隔={(now-last)*1000:.1f} ms")
                     return
                 if moved < .025 and angle < math.radians(2):
                     if now-last > 10:
@@ -367,6 +404,29 @@ class NavController(Node):
                     self._progress = None
             if self._progress is None:
                 self._progress = (x,y,z,yaw,now)
+
+        self._last_pose = pose
+        if self._wait.command is not None:
+            if not self._cloud_fresh():
+                self._hold("障碍点云异常", self._cloud_detail)
+                return
+            state = self._wait.check(self.guard_xy,self.cloud_time.nanoseconds,time.monotonic())
+            if state == 'lock':
+                if inside_body(self.guard_xy):
+                    self._hold("等待中车身范围有障碍", self._body_detail)
+                else:
+                    self._hold(f"通行等待超时 {time.monotonic()-self._wait.started:.2f} s "
+                               f"连续清空={self._wait.clear_count}/3", self._cloud_detail)
+                return
+            if state == 'wait':
+                self._publish_stop()
+                return
+            self._progress = None
+            self.los.reset()
+            self.yaw_ctrl.reset()
+            self.y_ctrl.reset()
+            self.avoid_ctrl.reset()
+            self.get_logger().info("连续三帧通行，重新起步")
 
         cur_x, cur_y, cur_z, cur_yaw = pose
 
@@ -390,6 +450,8 @@ class NavController(Node):
         err_yaw = norm_angle(self.target_yaw - cur_yaw)
         wz, vx_comp, aligned = self.yaw_ctrl.step(err_yaw)
         self._publish(vx_comp, 0.0, wz)
+        if self._wait.command is not None or self._fault:
+            return
 
         if aligned:
             if self._rotate_then_los:
@@ -474,6 +536,8 @@ class NavController(Node):
 
             vy, arrived = self.y_ctrl.step(err.y)
             self._publish(0.0, vy, 0.0)
+            if self._wait.command is not None or self._fault:
+                return
             if arrived:
                 # err.y 和 err.yaw 都到位, 检查 err.x 和 err_z
                 if (err.x < self.los.x_deadband
@@ -555,40 +619,62 @@ class NavController(Node):
         self._reset_obstacle_cache()
         self.get_logger().info(f"✅ 完成 | {detail}")
 
+    def _cloud_fresh(self):
+        return self.cloud_time is not None and -.05 <= (self.get_clock().now()-self.cloud_time).nanoseconds*1e-9 <= .35
+
     def report_ready(self):
         current = self._get_pose()
         ok = current is not None and all(map(math.isfinite, current))
         if self.guard:
-            ok = ok and self.cloud_time is not None and -.05 <= (self.get_clock().now()-self.cloud_time).nanoseconds*1e-9 <= .35
+            ok = ok and self._cloud_fresh()
         self.ready_pub.publish(Bool(data=ok))
 
     def cloud_cb(self, msg):
         self.cloud_time = None
         if msg.header.frame_id != "body" or not msg.data:
+            self._cloud_error = f"期望 body，收到 {msg.header.frame_id!r}，字节数={len(msg.data)}"
             return
         try:
             points = read_points_numpy(msg,field_names=["x","y","z"],skip_nans=True)
             self.guard_xy = project(points.reshape(-1,3),self.base_from_imu)
             self.cloud_time = rclpy.time.Time.from_msg(msg.header.stamp)
         except (ValueError,AssertionError,KeyError,TypeError) as exc:
-            self.get_logger().warning(f"Invalid obstacle cloud: {exc}")
+            self._cloud_error = f"点云解析失败 {exc}"
 
-    def _hold(self, reason):
+    def _cloud_detail(self):
+        if self.cloud_time is None:
+            return f"/fastlio2/body_cloud {self._cloud_error}"
+        age = (self.get_clock().now()-self.cloud_time).nanoseconds/1e6
+        return f"/fastlio2/body_cloud age={age:.1f} ms 允许=[-50,350] ms"
+
+    def _body_detail(self):
+        return f"{body_detail(self.guard_xy)} {self._cloud_detail()}"
+
+    def _hold(self, reason, diagnostic=None):
         self._publish_stop()
         if self.global_frame == 'field':
             self._fault = self.is_paused = True
-            self.get_logger().error(reason + "，已锁停，请确认后重新下发目标")
+            detail = diagnostic() if diagnostic else ""
+            last = self._position_text(self._last_pose) if self._last_pose is not None else "暂无"
+            self.get_logger().error(
+                f"[锁停] {reason} {detail} | 段={self._segment_id} 模式={self.mode} "
+                f"最近有效 {self.global_frame}={last}，确认后重新下发目标")
 
     def _publish(self, vx: float, vy: float, wz: float):
         if not all(math.isfinite(v) for v in (vx,vy,wz)):
             self._hold("无效速度")
             return
         if self.guard and (vx or vy or wz):
-            if self.cloud_time is None or not -.05 <= (self.get_clock().now()-self.cloud_time).nanoseconds*1e-9 <= .35:
-                self._hold("障碍点云缺失或过期")
+            if not self._cloud_fresh():
+                self._hold("障碍点云异常", self._cloud_detail)
                 return
             if blocked(self.guard_xy,vx,vy,wz):
-                self._hold("预测运动范围有障碍")
+                if inside_body(self.guard_xy):
+                    self._hold("车身范围有障碍", self._body_detail)
+                else:
+                    self._wait.begin((vx,vy,wz),self.cloud_time.nanoseconds,time.monotonic())
+                    self._publish_stop()
+                    self.get_logger().info("预测轨迹被占，短暂等待")
                 return
         self._last_vx = float(vx)
         self._last_vy = float(vy)
@@ -601,6 +687,7 @@ class NavController(Node):
         self.cmd_pub.publish(cmd)
 
     def _publish_stop(self):
+        self._last_vx = self._last_vy = self._last_wz = 0.0
         self.cmd_pub.publish(Twist())
 
     def _log_telemetry(self, cur_x, cur_y, cur_z, cur_yaw):

@@ -123,3 +123,37 @@ def test_one_pose_guard():
     assert err<1e-7
     with pytest.raises(ValueError,match='拒绝'):
         anchored(mb,fm@mb,mc,fc+.3,.03)
+
+
+def test_wait_transient_and_persistent():
+    from multi_robot_navigation.core.sweep import ObstacleWait
+    w = ObstacleWait()
+    clear = np.empty((0,2))
+    w.begin((.7,0.,0.),1,0.)
+    assert w.check(clear,2,.1)=='wait'
+    assert w.check(clear,2,.15)=='wait'
+    assert w.check(clear,3,.2)=='wait'
+    assert w.check(np.array([[.6,0.]]),4,.3)=='wait'
+    assert [w.check(clear,i,i*.1) for i in (5,6,7)] == ['wait','wait','clear']
+    assert w.command is None
+    w.begin((.7,0.,0.),10,1.)
+    assert w.check(np.array([[.345,0.]]),11,1.1)=='lock'
+    w.begin((.7,0.,0.),12,1.)
+    assert w.check(clear,13,3.)=='lock'
+
+
+def test_sweep_culling_matches_unculled():
+    rng = np.random.default_rng(444)
+    for _ in range(150):
+        xy = rng.uniform(-2,2,(12,2))
+        vx,vy,w = rng.uniform(-1.2,1.2,3)
+        count = math.ceil((math.hypot(vx,vy)+.57*abs(w))*.55/.025)
+        expected = False
+        for t in np.linspace(0,.55,count+1):
+            a = pose([0,0,0,0,0,w*t])[:2,:2]
+            v = np.array([vy,-vx])/w
+            offset = (a-np.eye(2))@v
+            if np.any(np.max(np.abs((xy-offset)@a),axis=1)<=.4):
+                expected=True
+                break
+        assert blocked(xy,vx,vy,w)==expected

@@ -150,3 +150,79 @@ def test_control_loop_reaches_new_destination(pair):
         pose.return_value = (4., 0., 0., 0.)
         wait(lambda: done)
         assert done == ['B'] and not c.is_active
+
+
+def test_field_obstacle_wait_restarts_same_segment(pair):
+    import numpy as np
+    _, c, _, _, _, _, _ = pair
+    c.global_frame = 'field'
+    c.guard = True
+    token = c._segment_id
+    with patch.object(c, '_get_pose', return_value=(0.,0.,0.,0.)), patch.object(c.cmd_pub, 'publish') as pub:
+        c.guard_xy = np.array([[.405,0.]])
+        c.cloud_time = c.get_clock().now()
+        for _ in range(10):
+            c.control_loop()
+            if c._wait.command is not None:
+                break
+        assert c._wait.command and not c.is_paused
+        assert pub.call_args.args[0].linear.x == 0
+        c.guard_xy = np.empty((0,2))
+        for _ in range(2):
+            c.cloud_time = c.get_clock().now()
+            c.control_loop()
+            assert pub.call_args.args[0].linear.x == 0
+        c.control_loop()
+        assert c._wait.command and c._wait.clear_count == 2
+        c.cloud_time = c.get_clock().now()
+        c.control_loop()
+        assert c._segment_id == token and pub.call_args.args[0].linear.x > 0
+        c.guard_xy = np.array([[.345,0.]])
+        c.cloud_time = c.get_clock().now()
+        c.control_loop()
+        assert c._fault and c.is_paused and pub.call_args.args[0].linear.x == 0
+
+
+@pytest.mark.parametrize('case', ['body', 'waiting', 'missing', 'stale', 'jump'])
+def test_lock_diagnostic(pair, case):
+    import numpy as np
+    from geometry_msgs.msg import TransformStamped
+    _, c, _, _, _, _, _ = pair
+    c.global_frame = 'field'
+    c.tf_timeout = .35
+    c._last_pose = (1., 2., .6, 0.)
+    events = []
+    with patch.object(c, 'get_logger') as logger, patch.object(c.cmd_pub, 'publish') as pub:
+        pub.side_effect = lambda cmd: events.append(cmd.linear.x)
+        logger.return_value.error.side_effect = lambda line: events.append(line)
+        if case in ('body','waiting'):
+            c.guard = True
+            c.guard_xy = np.array([[.5,0.],[-.1,.345],[.35,.18]])
+            c.cloud_time = c.get_clock().now()
+            if case == 'body':
+                c._publish(.1,0.,0.)
+            else:
+                c._wait.begin((.1,0.,0.),0,time.monotonic())
+                with patch.object(c,'_get_pose',return_value=c._last_pose):
+                    c.control_loop()
+            expected = ['车身范围','靠左侧','x=-0.100','y=+0.345','命中=2点','body_cloud']
+        elif case == 'jump':
+            c._progress = (*c._last_pose,time.monotonic()-.1)
+            with patch.object(c,'_get_pose',return_value=(1.5,2.,.9,.5)):
+                c.control_loop()
+            expected = ['位姿突变','ΔXY=0.5000','ΔZ|=0.3000','Δyaw|=28.648','参考=', '当前=']
+        elif case == 'missing':
+            with patch.object(c.tf_buffer,'lookup_transform',side_effect=RuntimeError('no transform')):
+                c.control_loop()
+            expected = ['TF 查询失败','no transform','map→odom','odom→body']
+        else:
+            t = TransformStamped()
+            t.header.stamp = (c.get_clock().now()-rclpy.duration.Duration(seconds=.6)).to_msg()
+            with patch.object(c.tf_buffer,'lookup_transform',return_value=t):
+                c.control_loop()
+            expected = ['TF 超时','age=', '350] ms','field→base_link','map→odom=']
+        c.control_loop()
+    assert c._fault and c.is_paused
+    assert len(events)==3 and events[0]==events[2]==0.
+    assert all(part in events[1] for part in ['[锁停]','段=', '模式=', '最近有效 field=',*expected]),events
+    print(events[1])
