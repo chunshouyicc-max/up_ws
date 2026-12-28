@@ -111,31 +111,38 @@ void IMUProcessor::undistort(SyncPackage &package)
     V3D cur_t_wi = m_kf->x().t_wi;
     M3D cur_r_il = m_kf->x().r_il;
     V3D cur_t_il = m_kf->x().t_il;
-    auto it_pcl = package.cloud->points.end() - 1;
-
-    for (auto it_kp = m_poses_cache.end() - 1; it_kp != m_poses_cache.begin(); it_kp--)
+    // Both streams share the same trajectory. Never predict the filter twice.
+    const auto compensate = [&](const CloudType::Ptr &cloud)
     {
-        auto head = it_kp - 1;
-        auto tail = it_kp;
+        if (!cloud || cloud->empty()) return;
+        auto it_pcl = cloud->points.end() - 1;
 
-        M3D imu_r_wi = head->rot;
-        V3D imu_t_wi = head->trans;
-        V3D imu_vel = head->vel;
-        V3D imu_acc = tail->acc;
-        V3D imu_gyro = tail->gyro;
-
-        for (; it_pcl->curvature / double(1000) > head->offset; it_pcl--)
+        for (auto it_kp = m_poses_cache.end() - 1; it_kp != m_poses_cache.begin(); it_kp--)
         {
-            dt = it_pcl->curvature / double(1000) - head->offset;
-            V3D point(it_pcl->x, it_pcl->y, it_pcl->z);
-            M3D point_rot = imu_r_wi * Sophus::SO3d::exp(imu_gyro * dt).matrix();
-            V3D point_pos = imu_t_wi + imu_vel * dt + 0.5 * imu_acc * dt * dt;
-            V3D p_compensate = cur_r_il.transpose() * (cur_r_wi.transpose() * (point_rot * (cur_r_il * point + cur_t_il) + point_pos - cur_t_wi) - cur_t_il);
-            it_pcl->x = p_compensate(0);
-            it_pcl->y = p_compensate(1);
-            it_pcl->z = p_compensate(2);
-            if (it_pcl == package.cloud->points.begin())
-                break;
+            auto head = it_kp - 1;
+            auto tail = it_kp;
+
+            M3D imu_r_wi = head->rot;
+            V3D imu_t_wi = head->trans;
+            V3D imu_vel = head->vel;
+            V3D imu_acc = tail->acc;
+            V3D imu_gyro = tail->gyro;
+
+            for (; it_pcl->curvature / double(1000) > head->offset; it_pcl--)
+            {
+                dt = it_pcl->curvature / double(1000) - head->offset;
+                V3D point(it_pcl->x, it_pcl->y, it_pcl->z);
+                M3D point_rot = imu_r_wi * Sophus::SO3d::exp(imu_gyro * dt).matrix();
+                V3D point_pos = imu_t_wi + imu_vel * dt + 0.5 * imu_acc * dt * dt;
+                V3D p_compensate = cur_r_il.transpose() * (cur_r_wi.transpose() * (point_rot * (cur_r_il * point + cur_t_il) + point_pos - cur_t_wi) - cur_t_il);
+                it_pcl->x = p_compensate(0);
+                it_pcl->y = p_compensate(1);
+                it_pcl->z = p_compensate(2);
+                if (it_pcl == cloud->points.begin())
+                    return;
+            }
         }
-    }
+    };
+    compensate(package.cloud);
+    compensate(package.navigation);
 }

@@ -2,6 +2,8 @@
 # -*- coding: utf-8 -*-
 
 import math
+import json
+import os
 from copy import deepcopy
 from rclpy.time import Time
 
@@ -25,6 +27,28 @@ class NavScheduler(Node):
         self.omni = self.declare_parameter('omni', False).value
         self.tf_timeout = self.declare_parameter('tf_timeout', 0.0).value
         self.planner = TopologyPlanner(graph_data, self.global_frame)
+
+        self.routes = []
+        self.retrying = False
+        self.retry_tail = []
+        area = json.loads(os.environ.get('BR_ARENA','null'))
+        if area:
+            from multi_robot_navigation.core.arena import Arena
+            from multi_robot_navigation.utils.geometry_utils import quaternion_to_yaw
+            from geometry_msgs.msg import Quaternion
+            arena = Arena(area)
+            for name in graph_data.get_all_nodes():
+                node = graph_data.get_node_pose(name)
+                xyz = [float(node['position'][key]) for key in 'xyz']
+                q = Quaternion(**{key:float(v) for key,v in node['orientation'].items()})
+                try:
+                    allowed = arena.valid((*xyz,quaternion_to_yaw(q)))
+                except ValueError:
+                    allowed = False
+                if not allowed:
+                    self.planner.unavailable.add(name)
+            self.create_subscription(String, '/br/route_blocked', self.route_blocked, 1)
+        self.result_pub = self.create_publisher(String, '/br/navigation_result', 10)
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -61,7 +85,52 @@ class NavScheduler(Node):
             ok = -.05 <= age <= self.tf_timeout
         self.ready_pub.publish(Bool(data=ok))
 
+    def result(self, goal, state, reason):
+        self.result_pub.publish(String(data=json.dumps(dict(goal=goal,state=state,reason=reason),
+                                                        ensure_ascii=False)))
+
+    def route_blocked(self, msg):
+        try:
+            event = json.loads(msg.data)
+            leg = event['leg']
+            if (not self.is_navigating or not self._expected or event['token'] != self._expected
+                    or type(leg) is not int or leg < 0):
+                return
+            route = self.routes[self.current_index]
+            edge = frozenset((route[leg],route[leg+1]))
+        except (ValueError,KeyError,IndexError,TypeError):
+            return
+        goal = self.task_name
+        if 'fault' in event:
+            self.result(goal,'LOCKED',event['fault'])
+            return
+        # Only one automatic retry. Never advance the task or invent a new goal.
+        if self.retrying or len(edge)!=2:
+            self.cancel(None)
+            self.result(goal,'BLOCKED','没有可执行的备用边')
+            return
+        # Preserve still-pending explicit stops / handoffs. Replan to the next
+        # required stop first, then replay the original verified suffix.
+        remaining = [name for group in self.routes[self.current_index+1:] for name in group[1:]]
+        self.retry_tail = []
+        for i,name in enumerate([route[-1]]+remaining):
+            if name == goal:
+                break
+            item = self.planner.graph.get_node_pose(name)
+            if 'operation' in item or item.get('transit') == 'stop':
+                self.retry_tail = [name]+remaining[i:]
+                break
+        self.planner.excluded = {edge}
+        self.planner.reverse_entry = (route[leg],route[leg+1])
+        self.retrying = True
+        self.result(goal,'REPLAN','受阻边 '+str(sorted(edge)))
+        self._switch(goal)
+
     def cancel(self, msg):
+        self.planner.excluded.clear()
+        self.planner.reverse_entry = None
+        self.retrying = False
+        self.retry_tail = []
         self.is_navigating = False
         self.path_segments.clear()
         self._expected = self._pending_goal = self.task_name = ""
@@ -76,6 +145,13 @@ class NavScheduler(Node):
         if not goal:
             return
 
+        self.planner.excluded.clear()
+        self.planner.reverse_entry = None
+        self.retrying = False
+        self.retry_tail = []
+        self._switch(goal)
+
+    def _switch(self, goal):
         if self.is_navigating or self._stop_id:
             # Invalidate all old completions before requesting stop. Same writer
             # and topic keep stop ordered after any already dispatched path.
@@ -110,16 +186,20 @@ class NavScheduler(Node):
             if not -0.05 <= age <= self.tf_timeout:
                 pose = None
         if pose is None:
+            self.result(goal,'FAILED','无有效位姿')
             self.get_logger().error('❌ 无位姿')
             return
 
         try:
-            path_msg, goal_names = self.planner.plan(goal, pose)
+            target = self.retry_tail[0] if self.retry_tail else goal
+            path_msg, goal_names = self.planner.plan(target, pose)
         except Exception as e:
+            self.result(goal,'FAILED',str(e))
             self.get_logger().error(f'❌ 规划失败: {e}')
             return
 
         if path_msg is None or len(path_msg.poses) < 2 or not goal_names:
+            self.result(goal,'BLOCKED' if self.retrying else 'FAILED','无可用同层路线')
             self.get_logger().error('❌ 空路径')
             return
 
@@ -128,6 +208,11 @@ class NavScheduler(Node):
             if len(path_msg.poses) > 2:
                 path_msg.poses.pop()
                 goal_names = goal_names[:-1]
+            if self.retry_tail:
+                tail = self.retry_tail[1:]
+                path_msg.poses.extend(self.planner.path_for_nodes(tail).poses)
+                goal_names.extend(tail)
+                self.planner.last_route.extend(tail)
             path_msg.poses[0] = pose
         elif restarting or self.global_frame == 'field':
             # Planner's first point is a heading anchor, not a destination.
@@ -162,11 +247,13 @@ class NavScheduler(Node):
         # BR 按需要停车的节点分组，旧控制器保留单点转向和两点直线。
         poses = path_msg.poses
         self.path_segments = []
+        self.routes = []
         if self.omni and self.global_frame == 'field':
             targets = [self.planner.graph.get_node_pose(name) for name in goal_names]
             positions = [p.pose.position for p in poses]
             try:
                 for first, last in groups(positions, targets):
+                    self.routes.append(self.planner.last_route[first:last+1])
                     self.path_segments.append(Path(header=path_msg.header,
                                                    poses=poses[first:last+1]))
             except ValueError as exc:
@@ -200,6 +287,7 @@ class NavScheduler(Node):
             self.is_navigating = False
             self.get_logger().info(f'🎉 导航完成: {self.task_name}')
             self.nav_complete_pub.publish(String(data=self.task_name))
+            self.result(self.task_name,'ARRIVED','')
         else:
             self._send_next()
 
@@ -236,7 +324,6 @@ class NavScheduler(Node):
 
 def main(args=None):
     rclpy.init(args=args)
-    import os
     path = os.environ.get('BR_TOPOLOGY')
     node = NavScheduler(TopologyGraphData(path, read_only=bool(path)))
     try:

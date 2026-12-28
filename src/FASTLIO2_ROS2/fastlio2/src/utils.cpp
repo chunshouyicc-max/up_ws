@@ -12,6 +12,8 @@ pcl::PointCloud<pcl::PointXYZINormal>::Ptr Utils::livox2PCL(const livox_ros_driv
             float x = msg->points[i].x;
             float y = msg->points[i].y;
             float z = msg->points[i].z;
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+                continue;
             if (x * x + y * y + z * z < min_range * min_range || x * x + y * y + z * z > max_range * max_range)
                 continue;
             pcl::PointXYZINormal p;

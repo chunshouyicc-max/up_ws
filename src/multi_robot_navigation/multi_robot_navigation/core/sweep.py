@@ -83,7 +83,7 @@ class ObstacleWait:
         self.stamp = stamp
         self.clear_count = 0
 
-    def check(self, xy, stamp, now, *, current=None):
+    def check(self, xy, stamp, now, *, current=None, unsafe=False):
         if now-self.started >= 2.0:
             return 'lock'
         if stamp <= self.stamp:
@@ -91,7 +91,7 @@ class ObstacleWait:
         self.stamp = stamp
         if inside_body(xy if current is None else current):
             return 'lock'
-        if blocked(xy,*self.command):
+        if unsafe or blocked(xy,*self.command):
             self.clear_count = 0
         else:
             self.clear_count += 1

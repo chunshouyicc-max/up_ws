@@ -30,6 +30,10 @@ class TopologyPlanner:
     def __init__(self, graph: TopologyGraphData, frame="map"):
         self.graph = graph
         self.frame = frame
+        self.excluded = set()
+        self.reverse_entry = None
+        self.unavailable = set()
+        self.last_route = []
 
     # ================================================================
     # 规划（含入口边选择）
@@ -45,6 +49,7 @@ class TopologyPlanner:
         4. 重排 final（仅非贴近 A 时）
         5. 末尾追加 goal（朝向对齐）
         """
+        self.last_route = []
         if not self.graph.node_exists(goal):
             return None, None
         if pose is None:
@@ -63,13 +68,34 @@ class TopologyPlanner:
                 return g0.nodes[n]['position']
             g0 = g
             g = nx.subgraph_view(g0,
-                filter_node=lambda n: abs(pos(n)['z'] - point.z) <= .12,
-                filter_edge=lambda a,b: abs(pos(a)['z']-pos(b)['z']) <= .12)
+                filter_node=lambda n: n not in self.unavailable and abs(pos(n)['z'] - point.z) <= .12,
+                filter_edge=lambda a,b: (frozenset((a,b)) not in self.excluded and
+                                         abs(pos(a)['z']-pos(b)['z']) <= .12))
             if goal not in g:
                 return None, None
             # Enter only at a nearby node or from a segment the robot is on.
             nearby = math.hypot(point.x-pos(A)['x'],point.y-pos(A)['y'])
             if nearby > .12:
+                if self.reverse_entry:
+                    # A blockage reported midway along a commissioned bidirectional
+                    # edge permits a retreat to its origin, never crossing the blockage.
+                    u,v = self.reverse_entry
+                    if not g0.has_edge(u,v) or u not in g:
+                        return None,None
+                    dx,dy = pos(v)['x']-pos(u)['x'],pos(v)['y']-pos(u)['y']
+                    length = math.hypot(dx,dy)
+                    if length < .01:
+                        return None,None
+                    px,py = point.x-pos(u)['x'],point.y-pos(u)['y']
+                    if (not 0 <= px*dx+py*dy <= length**2 or
+                            abs(px*dy-py*dx) > .12*length):
+                        return None,None
+                    try:
+                        route = nx.shortest_path(g,u,goal,weight='weight')
+                    except nx.NetworkXNoPath:
+                        return None,None
+                    self.last_route = [v]+route
+                    return self.path_for_nodes([u]+route+[goal]),route+[goal]
                 candidates = []
                 for u,v in g.edges:
                     x,y = pos(u)['x'],pos(u)['y']
@@ -95,7 +121,8 @@ class TopologyPlanner:
                     return None,None
                 route = min(options)[1]
                 # The scheduler replaces the first anchor with the live pose.
-                return self._make_path_msg([route[0]]+route+[goal]), route+[goal]
+                self.last_route = [v if route[0] == u else u] + route
+                return self.path_for_nodes([route[0]]+route+[goal]), route+[goal]
         if A == goal:
             p = [A]
         else:
@@ -108,9 +135,10 @@ class TopologyPlanner:
             # Only commission planar segments until the lift has an action protocol.
             if any(abs(self.graph.get_node_pose(n)['position']['z'] - pose.pose.position.z) > 0.12 for n in p):
                 return None, None
+            self.last_route = p if len(p)>1 else [A,A]
             if len(p) == 1:
-                return self._make_path_msg([A, A]), [A]
-            return self._make_path_msg(p + [goal]), p[1:] + [goal]
+                return self.path_for_nodes([A, A]), [A]
+            return self.path_for_nodes(p + [goal]), p[1:] + [goal]
 
         # ---- 判断 P 是否贴近 A ----
         posA = self.graph.get_node_pose(A)['position']
@@ -146,7 +174,7 @@ class TopologyPlanner:
         final = final + [goal]
 
         goal_names = final[1:]
-        return self._make_path_msg(final), goal_names
+        return self.path_for_nodes(final), goal_names
 
     # ================================================================
     # 内部
@@ -158,6 +186,8 @@ class TopologyPlanner:
 
         closest, min_dist = None, float('inf')
         for name in nodes:
+            if name in self.unavailable:
+                continue
             data = self.graph.get_node_pose(name)
             if data is None:
                 continue
@@ -193,7 +223,7 @@ class TopologyPlanner:
                 best_diff, best_x = diff, n
         return best_x
 
-    def _make_path_msg(self, path: list) -> Path:
+    def path_for_nodes(self, path: list) -> Path:
         msg = Path()
         msg.header.stamp = rclpy.time.Time().to_msg()
         msg.header.frame_id = self.frame

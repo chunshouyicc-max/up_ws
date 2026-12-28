@@ -9,6 +9,7 @@ from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, Opaq
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.actions import Node
 from br_bringup.geometry import digest, extrinsics, pose, xyzrpy
+from br_bringup.areas import profile
 from br_bringup.survey import operation_table
 
 
@@ -35,7 +36,13 @@ def start(ctx):
     mode = a['mode']
     site = root/'maps'/a['site']
     lio_file = share('fastlio2')/'config/lio.yaml'
-    i_b, i_l = extrinsics(load(cfg/'robot.yaml'), load(lio_file))
+    robot = load(cfg/'robot.yaml')
+    i_b, i_l = extrinsics(robot, load(lio_file))
+    nav = mode in ('auto','slam','control')
+    camera = None
+    if nav and a['camera']=='true' and robot.get('base_from_depth_optical') is not None:
+        camera = dict(frame=robot['depth_optical_frame'],topic=robot['depth_points_topic'],
+                      matrix=pose(robot['base_from_depth_optical']).tolist())
     nodes = [static('body','base_link',i_b), static('body','livox_frame',i_l)]
     if a['sensor'] == 'true':
         nodes.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(
@@ -43,7 +50,8 @@ def start(ctx):
     if a['camera'] == 'true':
         nodes.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(
             str(share('realsense2_camera')/'launch/rs_launch.py')),
-            launch_arguments={'align_depth.enable':'true'}.items()))
+            launch_arguments={'align_depth.enable':'true',
+                                        'pointcloud.enable':'true' if camera else 'false'}.items()))
     nodes.append(Node(package='fastlio2', executable='lio_node',namespace='fastlio2',
                       parameters=[{'config_path':str(lio_file)}]))
     if mode != 'localization':
@@ -84,7 +92,7 @@ def start(ctx):
     nodes.append(Node(package='br_bringup', executable='selector',
         parameters=[{'mode':mode, 'pcd':candidate, 'alignment':alignment,
                      'start_pose':start_pose,'body_from_base':xyzrpy(i_b),'timeout':timeout}]))
-    if mode in ('auto','slam','control'):
+    if nav:
         graph = cfg/'topology_map.json'
         topo = json.loads(graph.read_text())
         if not topo['nodes'] or not topo['edges']:
@@ -99,11 +107,21 @@ def start(ctx):
                 raise ValueError('Invalid topology edge')
             if e.get('verified') is not True:
                 raise ValueError('Only verified edges may enter control')
+        area = profile(root,site.name,a['team'],a['payload'])
+        if area and a['guard'] != 'true':
+            raise ValueError('已核验场地要求开启稠密点云及碰撞保护')
+        if not area:
+            print('未加载场地实测边界，仅沿已核验拓扑边预览，不允许局部绕行',flush=True)
+        nodes.append(Node(package='multi_robot_navigation',executable='br_perception',
+            additional_env={'BR_DEPTH_CLOUD':json.dumps(camera),'OPENBLAS_NUM_THREADS':'1',
+                            'BR_SELF_MASKS':json.dumps(robot.get('self_masks',{}).get(a['payload'],[]))},
+            parameters=[{'base_from_imu':np.linalg.inv(i_b).flatten().tolist()}]))
         for exe in ('nav_scheduler','nav_controller'):
             nodes.append(Node(package='multi_robot_navigation', executable=exe,
                 additional_env={'BR_TOPOLOGY':str(graph), 'BR_OPERATIONS':json.dumps(operations),
-                                'BR_MOTION_LOG':str(root/'log'/'motion')},
-                parameters=[{'omni':True,'global_frame':'field','tf_timeout':0.35,
+                                'BR_MOTION_LOG':str(root/'log'/'motion'),
+                                'BR_ARENA':json.dumps(area),'OPENBLAS_NUM_THREADS':'1'},
+                parameters=[{'omni':True,'dense_cloud':True,'global_frame':'field','tf_timeout':0.35,
                              'cloud_guard':a['guard']=='true','payload':a['payload'],
                              'base_from_imu':np.linalg.inv(i_b).flatten().tolist()}],
                 remappings=[('/cmd_vel','/br/preview/cmd_vel')]))

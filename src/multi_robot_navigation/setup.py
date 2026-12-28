@@ -28,6 +28,7 @@ setup(
             'topology_graph = multi_robot_navigation.topology.topology_graph:main',
             'nav_scheduler = multi_robot_navigation.scripts.nav_scheduler:main',
             'nav_controller = multi_robot_navigation.controllers.nav_controller:main',
+            'br_perception = multi_robot_navigation.scripts.perception:main',
             'lidar_2d = multi_robot_navigation.core.lidar_2d:main',
         ],
     },

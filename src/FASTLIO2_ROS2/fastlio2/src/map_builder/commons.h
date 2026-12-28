@@ -81,6 +81,7 @@ struct SyncPackage
 {
     Vec<IMUData> imus;
     CloudType::Ptr cloud;
+    CloudType::Ptr navigation;  // optional dense near-field scan, never registered in the map
     double cloud_start_time = 0.0;
     double cloud_end_time = 0.0;
 };

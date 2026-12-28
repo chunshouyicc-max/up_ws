@@ -6,3 +6,20 @@ base_from_lidar: [0.35, 0.0, 0.70, 0.0, 0.2617993877991494, 0.0]
 tools:
   sky:   {distance_m: 0.65, lateral_m: 0.0}  # 前，单天空
   earth: {distance_m: 0.80, lateral_m: 0.0}  # 后，双大地组合中心
+
+# 仅当实测完成后填写。相机光学系 +X右、+Y下、+Z前，变换方向为 base_link ← optical。
+depth_optical_frame: camera_depth_optical_frame
+depth_points_topic: /camera/camera/depth/color/points
+base_from_depth_optical: null  # [x,y,z,roll,pitch,yaw] m、rad。null 只采集
+# 从 base_link 到最外沿，按 [前,后,左,右] 填正数（米），包含机构和携带物。
+footprints:
+  empty: [0.35, 0.35, 0.35, 0.35]
+  earth: null
+  sky: null
+
+# 可选的实测车体回波盒，按载荷分组。每个盒为 [xmin,ymin,zmin,xmax,ymax,zmax]，base_link 米。
+# 仅覆盖确定属于自身的实体，不用整段夹爪工作空间遮罩。
+self_masks:
+  empty: []
+  earth: []
+  sky: []

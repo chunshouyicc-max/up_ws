@@ -31,6 +31,12 @@ struct NodeConfig
     bool print_time_cost = false;
     double imu_acc_scale = 9.81;
 };
+struct LidarFrame
+{
+    double stamp;
+    CloudType::Ptr mapping;
+    CloudType::Ptr navigation;
+};
 struct StateData
 {
     bool lidar_pushed = false;
@@ -39,7 +45,7 @@ struct StateData
     double last_lidar_time = -1.0;
     double last_imu_time = -1.0;
     std::deque<IMUData> imu_buffer;
-    std::deque<std::pair<double, pcl::PointCloud<pcl::PointXYZINormal>::Ptr>> lidar_buffer;
+    std::deque<LidarFrame> lidar_buffer;
     nav_msgs::msg::Path path;
 };
 
@@ -54,6 +60,7 @@ public:
         m_imu_sub = this->create_subscription<sensor_msgs::msg::Imu>(m_node_config.imu_topic, 10, std::bind(&LIONode::imuCB, this, std::placeholders::_1));
         m_lidar_sub = this->create_subscription<livox_ros_driver2::msg::CustomMsg>(m_node_config.lidar_topic, 10, std::bind(&LIONode::lidarCB, this, std::placeholders::_1));
 
+        m_navigation_pub = create_publisher<sensor_msgs::msg::PointCloud2>("navigation_cloud", 2);
         m_body_cloud_pub = this->create_publisher<sensor_msgs::msg::PointCloud2>("body_cloud", 10000);
         m_world_cloud_pub = this->create_publisher<sensor_msgs::msg::PointCloud2>("world_cloud", 10000);
         m_path_pub = this->create_publisher<nav_msgs::msg::Path>("lio_path", 10000);
@@ -137,20 +144,26 @@ public:
         if (msg->point_num != msg->points.size()) return;
         CloudType::Ptr cloud = Utils::livox2PCL(msg, m_builder_config.lidar_filter_num, m_builder_config.lidar_min_range, m_builder_config.lidar_max_range);
         if (cloud->empty()) return;
+        CloudType::Ptr navigation;
+        if (m_navigation_pub->get_subscription_count() > 0)
+        {
+            // Retain close, low returns independently of the LIO sampling stride.
+            navigation = Utils::livox2PCL(msg, 1, 0.10, 5.0);
+        }
         std::lock_guard<std::mutex> lock(m_state_data.lidar_mutex);
         double timestamp = Utils::getSec(msg->header);
         if (timestamp < m_state_data.last_lidar_time)
         {
             RCLCPP_WARN(this->get_logger(), "Lidar Message is out of order");
             m_state_data.lidar_pushed = false;
-            std::deque<std::pair<double, pcl::PointCloud<pcl::PointXYZINormal>::Ptr>>().swap(m_state_data.lidar_buffer);
+            std::deque<LidarFrame>().swap(m_state_data.lidar_buffer);
         }
         if (m_state_data.lidar_buffer.size() >= 10)
         {
             m_state_data.lidar_buffer.pop_front();
             m_state_data.lidar_pushed = false;
         }
-        m_state_data.lidar_buffer.emplace_back(timestamp, cloud);
+        m_state_data.lidar_buffer.push_back({timestamp, cloud, navigation});
         m_state_data.last_lidar_time = timestamp;
     }
 
@@ -160,11 +173,24 @@ public:
             return false;
         if (!m_state_data.lidar_pushed)
         {
-            m_package.cloud = m_state_data.lidar_buffer.front().second;
+            const auto &frame = m_state_data.lidar_buffer.front();
+            m_package.cloud = frame.mapping;
+            m_package.navigation = frame.navigation;
             std::sort(m_package.cloud->points.begin(), m_package.cloud->points.end(), [](PointType &p1, PointType &p2)
                       { return p1.curvature < p2.curvature; });
-            m_package.cloud_start_time = m_state_data.lidar_buffer.front().first;
+            m_package.cloud_start_time = frame.stamp;
             m_package.cloud_end_time = m_package.cloud_start_time + m_package.cloud->points.back().curvature / 1000.0;
+            if (m_package.navigation)
+            {
+                // Do not extrapolate beyond the sparse scan's IMU propagation time.
+                auto &points = m_package.navigation->points;
+                const float end = m_package.cloud->points.back().curvature;
+                points.erase(std::remove_if(points.begin(), points.end(),
+                    [end](const PointType &p) { return p.curvature > end; }), points.end());
+                std::sort(points.begin(), points.end(), [](const PointType &a, const PointType &b)
+                          { return a.curvature < b.curvature; });
+                m_package.navigation->width = points.size();
+            }
             m_state_data.lidar_pushed = true;
         }
         if (m_state_data.last_imu_time < m_package.cloud_end_time)
@@ -278,6 +304,13 @@ public:
 
         publishCloud(m_body_cloud_pub, body_cloud, m_node_config.body_frame, m_package.cloud_end_time);
 
+        if (m_package.navigation && !m_package.navigation->empty())
+        {
+            auto near = m_builder->lidar_processor()->transformCloud(
+                m_package.navigation, m_kf->x().r_il, m_kf->x().t_il);
+            publishCloud(m_navigation_pub, near, m_node_config.body_frame, m_package.cloud_end_time);
+        }
+
         CloudType::Ptr world_cloud = m_builder->lidar_processor()->transformCloud(m_package.cloud, m_builder->lidar_processor()->r_wl(), m_builder->lidar_processor()->t_wl());
 
         publishCloud(m_world_cloud_pub, world_cloud, m_node_config.world_frame, m_package.cloud_end_time);
@@ -289,6 +322,7 @@ private:
     rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr m_lidar_sub;
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr m_imu_sub;
 
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr m_navigation_pub;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr m_body_cloud_pub;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr m_world_cloud_pub;
     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr m_path_pub;

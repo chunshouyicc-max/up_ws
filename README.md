@@ -6,6 +6,8 @@ ROS 2 Jazzy。MID-360 → FAST-LIO2 → 已有地图 Localizer 或在线 PGO →
 
 [连续全向控制仿真对比](docs/motion_comparison.md) · `./run.sh compare` 可复跑 140 组配对实验。
 
+[导航点云与同层绕行](docs/local_navigation.md) · `./run.sh area` 配置实测支撑区域，`./run.sh bypass-test` 复跑 ROS 2 绕行和备用路线。
+
 ## 运行关系
 
 - 建图时同步处理点云和里程计。停车窗口在连续 odom 内平均位置和同半球四元数。相对位姿为 inverse(odom_from_key) × odom_from_base。保存时以同一份关键帧优化结果生成 PCD 和 map_from_key × key_from_base。

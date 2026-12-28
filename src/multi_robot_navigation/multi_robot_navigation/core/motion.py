@@ -42,9 +42,10 @@ def _rotation(yaw):
 
 class ScanHistory:
     """Keep actual hits in odom. Never decimate or replace the current hard guard."""
-    def __init__(self, memory_s):
+    def __init__(self, memory_s, *, cell=.03, limit=2048):
         if not 0 <= memory_s <= 1.:
             raise ValueError('memory_s must be in [0,1]')
+        self.cell, self.limit = cell, limit
         self.ttl = int(memory_s*1e9)
         self.frames = deque(maxlen=10)
         self.last = None
@@ -61,13 +62,13 @@ class ScanHistory:
                 self.frames.clear()
         self.last = stamp, pose
         if len(xy):
-            # One measured point per 3 cm cell per frame. Bound memory by distance.
-            cells = np.floor(xy/.03).astype(np.int32)
+            # One measured point per cell per frame. Bound memory by distance.
+            cells = np.floor(xy/self.cell).astype(np.int32)
             keys = cells[:, 0]*512 + cells[:, 1]
             _, indices = np.unique(keys, return_index=True)
             hits = xy[indices]
-            if len(hits) > 2048:
-                hits = hits[np.argpartition(np.sum(hits**2, axis=1), 2047)[:2048]]
+            if len(hits) > self.limit:
+                hits = hits[np.argpartition(np.sum(hits**2, axis=1), self.limit-1)[:self.limit]]
             self.frames.append((stamp, hits @ _rotation(pose[2]).T + pose[:2]))
 
     def query(self, now, pose):
@@ -79,3 +80,9 @@ class ScanHistory:
         if not self.frames:
             return np.empty((0, 2))
         return (np.concatenate([pts for _, pts in self.frames])-pose[:2]) @ _rotation(pose[2])
+
+
+def reproject(xy, source, current):
+    """Re-express the complete sensor frame at a later base pose in odom."""
+    offset = np.asarray(source[:2])-current[:2]
+    return xy @ _rotation(source[2]-current[2]).T + offset @ _rotation(current[2])

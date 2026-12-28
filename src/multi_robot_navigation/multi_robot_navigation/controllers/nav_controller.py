@@ -16,7 +16,7 @@ import json
 import os
 import math
 from multi_robot_navigation.core.omni import OmniLOS
-from multi_robot_navigation.core.motion import BodyVelocity, ScanHistory
+from multi_robot_navigation.core.motion import BodyVelocity, ScanHistory, reproject
 from multi_robot_navigation.core.motion_log import MotionLog
 import time
 import numpy as np
@@ -173,8 +173,27 @@ class NavController(Node):
         self._last_tel = float("-inf")
 
         self.guard = self.declare_parameter("cloud_guard",False).value
+        self.dense = self.declare_parameter('dense_cloud', False).value
+        self.cloud_topic = '/br/nav_cloud' if self.dense else '/fastlio2/body_cloud'
         self.cloud_time = None
+        self.pilot = None
+        self.support = ScanHistory(.65,cell=.08,limit=11000)
+        self.floor_xy = np.empty((0,2))
+        self.predicted = np.empty((0,2))
+        area = json.loads(os.environ.get('BR_ARENA','null'))
+        if area:
+            from multi_robot_navigation.core.arena import Arena
+            from multi_robot_navigation.core.local_grid import MovingReturns
+            from multi_robot_navigation.core.bypass import LocalPilot
+            from multi_robot_navigation.utils.local_debug import LocalDebug
+            if not self.omni or self.global_frame != 'field' or not self.dense or not self.guard:
+                raise ValueError('Field bypass requires guarded BR perception')
+            self.pilot = LocalPilot(Arena(area))
+            self.dynamic = MovingReturns()
+            self.debug = LocalDebug(self)
+            self.blocked_pub = self.create_publisher(String,'/br/route_blocked',1)
         self.guard_xy = np.empty((0,2))
+        self.scan_origin = self.compensated = None
         self.history_xy = np.empty((0,2))
         self._pending_scans = deque(maxlen=4)
         self.memory = ScanHistory(cfg['Motion']['memory_s'])
@@ -192,10 +211,11 @@ class NavController(Node):
         if self.guard:
             values = self.declare_parameter("base_from_imu",np.eye(4).flatten().tolist()).value
             self.base_from_imu = np.array(values).reshape(4,4)
-            self.create_subscription(PointCloud2, "/fastlio2/body_cloud", self.cloud_cb, 1)
+            self.create_subscription(PointCloud2, self.cloud_topic, self.cloud_cb, 1)
         self._progress = None
         self._wait = ObstacleWait()
         self._fault = False
+        self._awaiting_route = False
         self.create_timer(self.dt, self.control_loop)
         if self.global_frame == 'field':
             self.ready_pub = self.create_publisher(Bool,'/br/controller_ready',1)
@@ -219,6 +239,7 @@ class NavController(Node):
 
         self._wait = ObstacleWait()
         self._fault = False
+        self._awaiting_route = False
         self._last_pose = None
         self._last_pose_stamp = None
         self._progress = None
@@ -241,6 +262,8 @@ class NavController(Node):
                 targets.append(target)
             self.track = OmniLOS(origin, targets[-1], self.operations, self.omni_cfg,
                                  self.dt, self.arrive_n, via=targets[:-1])
+            if self.pilot:
+                self.pilot.reset()
             self.mode = "OMNI"
             self._segment_id = token
             self.is_active = True
@@ -375,6 +398,8 @@ class NavController(Node):
 
     def _stop_segment(self):
         self._publish_stop("CANCEL")
+        if self.pilot:
+            self.pilot.reset()
         self._segment_id = ""
         self.is_active = False
         self.is_paused = False
@@ -425,6 +450,10 @@ class NavController(Node):
         if not self.is_active:
             return
 
+        if self._awaiting_route:
+            self._publish_stop("REPLAN")
+            return
+
         if self.is_paused:
             self._publish_stop("LOCK" if self._fault else "PAUSE")
             return
@@ -466,12 +495,19 @@ class NavController(Node):
         if self.omni:
             self._last_pose_stamp = self.pose_stamp
             self._observe_motion()
+            if self.compensated is not None and inside_body(self.compensated):
+                self._hold("运动补偿后车身范围有障碍",lambda: body_detail(self.compensated))
+                return
+            if self.pilot and not self._local_ready(pose):
+                return
         if self._wait.command is not None:
             if not self._cloud_fresh():
                 self._hold("障碍点云异常", self._cloud_detail)
                 return
-            state = self._wait.check(self._sweep_points(),self.cloud_time.nanoseconds,
-                                     time.monotonic(),current=self.guard_xy)
+            points = self._sweep_points()
+            unsafe = self.pilot and self.pilot.safe(pose,self._wait.command,points)
+            state = self._wait.check(points,self.cloud_time.nanoseconds,
+                                     time.monotonic(),current=self.guard_xy,unsafe=unsafe)
             if state == 'lock':
                 if inside_body(self.guard_xy):
                     self._hold("等待中车身范围有障碍", self._body_detail)
@@ -497,16 +533,21 @@ class NavController(Node):
                 self._hold("车身范围有障碍", self._body_detail)
                 return
             previous = self._last_vx, self._last_vy, self._last_wz
-            cmd, done = self.track.step(pose, previous, self.pose_stamp,
+            active = self.pilot.active(self.track) if self.pilot else self.track
+            cmd, done = active.step(pose, previous, self.pose_stamp,
                                         measured=self.measured,
                                         obstacles=self._sweep_points() if self.guard else None)
-            if done:
+            if done and active is not self.track:
+                self._publish_stop('REJOIN')
+                self.pilot.rejoin(self.track)
+                self.get_logger().info('绕行结束，恢复原目标和夹爪对准')
+            elif done:
                 self._finish(self.track.status)
             else:
                 self._publish(*cmd)
                 if time.monotonic() - self._last_tel >= .5:
                     self._last_tel = time.monotonic()
-                    self.get_logger().info(self.track.status)
+                    self.get_logger().info(('DETOUR ' if active is not self.track else '')+active.status)
             return
 
         cur_x, cur_y, cur_z, cur_yaw = pose
@@ -718,8 +759,8 @@ class NavController(Node):
 
     def _observe_motion(self):
         # The rolling obstacle model and speed estimate must not inherit PGO jumps.
-        self.measured = self.odom_stamp = None
-        self.history_xy = np.empty((0,2))
+        self.measured = self.odom_stamp = self.compensated = None
+        self.history_xy = self.floor_xy = self.predicted = np.empty((0,2))
         now = self.get_clock().now().nanoseconds
         try:
             tf = self.tf_buffer.lookup_transform('odom', 'base_link', rclpy.time.Time())
@@ -730,18 +771,31 @@ class NavController(Node):
             self.odom_stamp = ns
             self.measured = self.velocity.update(ns, pose)
             while self._pending_scans:
-                stamp, xy = self._pending_scans[0]
+                stamp, xy, floor, solids = self._pending_scans[0]
                 if stamp.nanoseconds > ns:
                     break  # TF may arrive after the corresponding cloud.
                 self._pending_scans.popleft()
-                if now-stamp.nanoseconds >= self.memory.ttl:
+                if now-stamp.nanoseconds >= max(self.memory.ttl,self.support.ttl):
                     continue
                 try:
                     source = self.tf_buffer.lookup_transform('odom','base_link',stamp)
-                    self.memory.add(stamp.nanoseconds, xy, self._planar(source))
+                    origin = self._planar(source)
+                    if stamp == self.cloud_time:
+                        self.scan_origin = origin
+                    self.memory.add(stamp.nanoseconds, xy, origin)
+                    if self.pilot:
+                        self.support.add(stamp.nanoseconds, floor, origin)
+                        self.dynamic.update(solids, origin, stamp.nanoseconds)
                 except (TransformException, ValueError):
                     continue  # Raw current scan still guards the robot.
+            if self.scan_origin is not None and self.dense:
+                self.compensated = reproject(self.guard_xy, self.scan_origin,pose)
             self.history_xy = self.memory.query(now, pose)
+            if self.pilot:
+                self.floor_xy = self.support.query(now, pose)
+                self.predicted = self.dynamic.query(pose, now)
+                if len(self.predicted):
+                    self.history_xy = np.concatenate((self.history_xy,self.predicted))
         except (TransformException, ValueError):
             return
 
@@ -754,15 +808,69 @@ class NavController(Node):
         return pose
 
     def _sweep_points(self):
+        current = self.guard_xy if self.compensated is None else self.compensated
         if len(self.history_xy):
-            return np.concatenate((self.guard_xy, self.history_xy))
-        return self.guard_xy
+            return np.concatenate((current, self.history_xy))
+        return current
+
+    def _local_ready(self, pose):
+        if not self._cloud_fresh():
+            self._hold("障碍点云异常",self._cloud_detail)
+            return False
+        if inside_body(self.guard_xy):
+            self._hold("车身范围有障碍",self._body_detail)
+            return False
+        pilot = self.pilot
+        if (pilot.arena.foot.hit(self.guard_xy)
+                or (self.compensated is not None and pilot.arena.foot.hit(self.compensated))):
+            self._hold("夹爪或载荷外廓命中障碍",self._cloud_detail)
+            return False
+        try:
+            if not pilot.arena.valid(pose):
+                self._hold("当前位置或外廓越过场地边界")
+                return False
+            if not pilot.arena.valid(self.track.goal):
+                self._hold("目标外廓不在允许区域")
+                return False
+            now = time.monotonic()
+            revision = pilot.revisions
+            self.debug.forecast(self.predicted, self.odom_stamp)
+            state = pilot.refresh(self.track, pose, self._sweep_points(), self.floor_xy,
+                                  now,self.debug.publish,self.cloud_time.nanoseconds)
+            if pilot.revisions != revision:
+                self._wait = ObstacleWait()
+                self.get_logger().info(f'启用局部绕行 路点={len(pilot.detour.points)}')
+                self._publish_stop('BYPASS_START')
+                return False
+        except (ValueError, RuntimeError, ArithmeticError) as exc:
+            self._hold(f"局部规划异常 {exc}")
+            return False
+        if state == 'CHECK_CLEAR':
+            self._publish_stop('CHECK_CLEAR')
+            return False
+        if state in ('BLOCKED','STALE_GRID'):
+            self._publish_stop(state)
+            if pilot.hold_since is None:
+                pilot.hold_since = now
+            elif now-pilot.hold_since >= 2.:
+                if state == 'BLOCKED' and pilot.detour is None:
+                    self._awaiting_route = True
+                    self.get_logger().warning(f'原路持续受阻，保持零速度并请求备用路线 {self._segment_id}')
+                    self.blocked_pub.publish(String(data=json.dumps(
+                        dict(token=self._segment_id,leg=self.track.index))))
+                else:
+                    self._hold(f'局部规划超时 {state}',self._cloud_detail)
+            return False
+        pilot.hold_since = None
+        return True
 
     def _record(self, state):
         if self.motion_log is None or self.track is None or not self.is_active:
             return
         now = self.get_clock().now().nanoseconds
-        t = self.track
+        t = self.pilot.active(self.track) if self.pilot else self.track
+        if t is not self.track and state == 'TRACK':
+            state = 'DETOUR'
         wheels = self.wheels if self.wheels and 0 <= now-self.wheels[0] < 150000000 else (None,)*4
         odom = self.odom_stamp
         if odom is not None and now-odom > 250000000:
@@ -776,24 +884,36 @@ class NavController(Node):
                              len(self.history_xy),self.motion_log.dropped))
 
     def cloud_cb(self, msg):
-        self.cloud_time = None
-        if msg.header.frame_id != "body" or not msg.data:
-            self._cloud_error = f"期望 body，收到 {msg.header.frame_id!r}，字节数={len(msg.data)}"
+        self.cloud_time = self.scan_origin = self.compensated = None
+        frame = 'base_link' if self.dense else 'body'
+        if msg.header.frame_id != frame or not msg.data:
+            self._cloud_error = f"期望 {frame}，收到 {msg.header.frame_id!r}，字节数={len(msg.data)}"
             return
         try:
-            points = read_points_numpy(msg,field_names=["x","y","z"],skip_nans=True)
-            self.guard_xy = project(points.reshape(-1,3),self.base_from_imu)
+            floor = solids = np.empty((0,2))
+            if self.dense:
+                points = read_points_numpy(msg,field_names=['x','y','z','intensity']).reshape(-1,4)
+                if (not len(points) or not np.isfinite(points).all()
+                        or not np.isin(points[:,3],(0.,1.,2.)).all()):
+                    raise ValueError('invalid classified cloud')
+                self.guard_xy = points[points[:,3]!=0,:2]
+                if self.pilot:
+                    floor = points[points[:,3]==0,:2]
+                    solids = points[points[:,3]==1,:2]
+            else:
+                points = read_points_numpy(msg,field_names=["x","y","z"],skip_nans=True)
+                self.guard_xy = project(points.reshape(-1,3),self.base_from_imu)
             self.cloud_time = rclpy.time.Time.from_msg(msg.header.stamp)
-            if self.omni and self.memory.ttl:
-                self._pending_scans.append((self.cloud_time, self.guard_xy))
+            if self.omni and (self.memory.ttl or self.pilot):
+                self._pending_scans.append((self.cloud_time, self.guard_xy, floor, solids))
         except (ValueError,AssertionError,KeyError,TypeError) as exc:
             self._cloud_error = f"点云解析失败 {exc}"
 
     def _cloud_detail(self):
         if self.cloud_time is None:
-            return f"/fastlio2/body_cloud {self._cloud_error}"
+            return f"{self.cloud_topic} {self._cloud_error}"
         age = (self.get_clock().now()-self.cloud_time).nanoseconds/1e6
-        return f"/fastlio2/body_cloud age={age:.1f} ms 允许=[-50,350] ms"
+        return f"{self.cloud_topic} age={age:.1f} ms 允许=[-50,350] ms"
 
     def _body_detail(self):
         return f"{body_detail(self.guard_xy)} {self._cloud_detail()}"
@@ -802,6 +922,9 @@ class NavController(Node):
         self._publish_stop("LOCK")
         if self.global_frame == 'field':
             self._fault = self.is_paused = True
+            if self.pilot and self.track:
+                self.blocked_pub.publish(String(data=json.dumps(
+                    dict(token=self._segment_id,leg=self.track.index,fault=reason))))
             detail = diagnostic() if diagnostic else ""
             last = self._position_text(self._last_pose) if self._last_pose is not None else "暂无"
             self.get_logger().error(
@@ -819,6 +942,16 @@ class NavController(Node):
             points = self._sweep_points()
             if self.omni:
                 vx, vy, wz = limit_exit(points, (vx,vy,wz))
+            if self.pilot:
+                issue = self.pilot.safe(self._last_pose,(vx,vy,wz),points)
+                if issue == 'FIELD_BOUNDARY':
+                    self._hold('预测外廓越过场地边界')
+                    return
+                if issue:
+                    self._wait.begin((vx,vy,wz),self.cloud_time.nanoseconds,time.monotonic())
+                    self._publish_stop('WAIT')
+                    self.get_logger().info(f'等待局部通行 {issue}',throttle_duration_sec=.5)
+                    return
             if blocked(points,vx,vy,wz):
                 if inside_body(self.guard_xy):
                     self._hold("车身范围有障碍", self._body_detail)
@@ -841,6 +974,8 @@ class NavController(Node):
     def _publish_stop(self, state="STOP"):
         if self.track is not None:
             self.track.stop()
+            if self.pilot and self.pilot.detour:
+                self.pilot.detour.stop()
         self._last_vx = self._last_vy = self._last_wz = 0.0
         self.cmd_pub.publish(Twist())
         self._record(state)
@@ -935,6 +1070,8 @@ class NavController(Node):
     def destroy_node(self) -> bool:
         if self.context.ok():
             self._publish_stop()
+        if self.pilot:
+            self.pilot.close()
         if self.motion_log is not None:
             self.motion_log.close()
         return super().destroy_node()
