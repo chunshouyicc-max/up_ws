@@ -9,7 +9,7 @@ from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, Opaq
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.actions import Node
 from br_bringup.geometry import digest, extrinsics, pose, xyzrpy
-from br_bringup.survey import transform
+from br_bringup.survey import operation_table
 
 
 def share(pkg):
@@ -89,8 +89,7 @@ def start(ctx):
         topo = json.loads(graph.read_text())
         if not topo['nodes'] or not topo['edges']:
             raise ValueError('No commissioned field routes')
-        for n in topo['nodes'].values():
-            transform(n)
+        operations = operation_table(topo, load(cfg/'robot.yaml').get('tools', {}))
         for e in topo['edges']:
             cost = float(e.get('cost',1.0))
             if not np.isfinite(cost) or cost <= 0 or any(e[k] not in topo['nodes'] for k in ('from','to')):
@@ -99,8 +98,8 @@ def start(ctx):
                 raise ValueError('Only verified edges may enter control')
         for exe in ('nav_scheduler','nav_controller'):
             nodes.append(Node(package='multi_robot_navigation', executable=exe,
-                additional_env={'BR_TOPOLOGY':str(graph)},
-                parameters=[{'global_frame':'field','tf_timeout':0.35,
+                additional_env={'BR_TOPOLOGY':str(graph), 'BR_OPERATIONS':json.dumps(operations)},
+                parameters=[{'omni':True,'global_frame':'field','tf_timeout':0.35,
                              'cloud_guard':a['guard']=='true',
                              'base_from_imu':np.linalg.inv(i_b).flatten().tolist()}],
                 remappings=[('/cmd_vel','/br/preview/cmd_vel')]))

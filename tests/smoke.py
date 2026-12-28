@@ -11,7 +11,8 @@ import time
 import numpy as np
 import rclpy
 from geometry_msgs.msg import TransformStamped, Twist
-from nav_msgs.msg import Odometry
+from nav_msgs.msg import Odometry, Path as NavPath
+from br_bringup.survey import operation_node
 from sensor_msgs_py.point_cloud2 import create_cloud
 from sensor_msgs.msg import PointCloud2, PointField
 from std_msgs.msg import Header, String
@@ -38,6 +39,9 @@ with tempfile.TemporaryDirectory() as tmp:
     (field/'start_poses.yaml').write_text(f'red_ground1: [{start_x},0,0,0,0,0]')
     nodes = {k:dict(position=dict(x=x,y=0,z=0), orientation=dict(x=0,y=0,z=0,w=1))
              for k,x in [('A',0),('B',2)]}
+    if case == 'slam':
+        tools = yaml.safe_load(robot)['tools']
+        nodes['B'] = operation_node(tools, 'earth', [2., 0., 0.], 0.)
     (field/'topology_map.json').write_text(json.dumps(dict(nodes=nodes, edges=[{'from':'A','to':'B','verified':True}])))
     xyz = np.random.default_rng(111).uniform(-2,2,(1500,3))
     # Keep the forward swept volume clear in base_link.
@@ -70,6 +74,8 @@ with tempfile.TemporaryDirectory() as tmp:
     for part in ('controller','planner'):
         n.create_subscription(Bool, '/br/'+part+'_ready', lambda m,key=part:ready.update({key:m.data}), 1)
     speeds=[]
+    plans = []
+    n.create_subscription(NavPath, '/global_plan', plans.append, 10)
     sub=n.create_subscription(Twist,'/br/preview/cmd_vel',lambda m:speeds.append(m.linear.x),10)
     fields=[PointField(name=name,offset=i*4,datatype=7,count=1) for i,name in enumerate(['x','y','z','intensity'])]
     msg=create_cloud(Header(frame_id='body'),fields,np.column_stack((xyz,np.ones(len(xyz)))).astype('f4'))
@@ -120,6 +126,9 @@ with tempfile.TemporaryDirectory() as tmp:
         timeout=time.monotonic()+1.2
         while time.monotonic()<timeout:
             rclpy.spin_once(n,timeout_sec=.04)
+        assert plans and len(plans[-1].poses) == 2
+        if case == 'slam':
+            assert abs(plans[-1].poses[-1].pose.orientation.z) > .99
         assert len(speeds)>=5 and speeds[-5:]==[0.]*5,speeds[-5:]
         print(case, sources, 'PASS field localization, route, positive preview, stale TF stop')
     finally:

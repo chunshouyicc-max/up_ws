@@ -139,3 +139,43 @@ def generate(folder, catalog, graph):
     result = dict(map_sha256=data['map_sha256'],targets=candidates)
     write_safe(folder/'candidates.json',json.dumps(result,indent=2,ensure_ascii=False,allow_nan=False),replace=True)
     return candidates
+
+
+def operation_node(tools, tool, target, approach):
+    """Field target XY, support Z and approach angle from base towards work."""
+    sign = {'sky': 1, 'earth': -1}[tool]
+    params = tools[tool]
+    d, b = float(params['distance_m']), float(params['lateral_m'])
+    x, y, z = target
+    if d <= 0 or not np.isfinite([d, b, x, y, z, approach]).all():
+        raise ValueError('请检查夹爪距离、目标坐标和接近方向')
+    yaw = approach if sign == 1 else approach + math.pi
+    a = sign * d
+    c, s = math.cos(yaw), math.sin(yaw)
+    result = node(pose([x-c*a+s*b, y-s*a-c*b, z, 0., 0., yaw]))
+    result['operation'] = dict(tool=tool, target=list(target), approach=approach,
+                               offset=[a, b])
+    return result
+
+
+def operation_table(graph, tools, only=None):
+    """Path carries poses only. Require an unambiguous planar pose per tool."""
+    poses = {}
+    for name, item in graph['nodes'].items():
+        t = transform(item)
+        poses[name] = [*t[:3, 3], math.atan2(t[1, 0], t[0, 0])]
+    table = []
+    for name, item in graph['nodes'].items():
+        if 'operation' not in item or (only is not None and name != only):
+            continue
+        op = item['operation']
+        expected = operation_node(tools, op['tool'], op['target'], op['approach'])
+        if (not np.allclose(transform(expected), transform(item), atol=1e-8, rtol=0)
+                or op['offset'] != expected['operation']['offset']):
+            raise ValueError(f'{name} 夹爪参数或停车位已变化，请重新生成并核验连边')
+        for other, p in poses.items():
+            if (other != name and math.dist(p[:3], poses[name][:3]) < 1e-6
+                    and abs(math.remainder(p[3]-poses[name][3], math.tau)) < 1e-6):
+                raise ValueError(f'{name} 和 {other} 停车位重合，无法区分操作')
+        table.append(dict(goal=poses[name], **op))
+    return table

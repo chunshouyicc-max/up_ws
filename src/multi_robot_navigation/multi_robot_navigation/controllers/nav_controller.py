@@ -3,14 +3,18 @@
 """
 NavController — 统一导航控制器
 
-订阅 /nav_path:
+BR omni 模式用两点段同步控制平移与朝向。
+传统模式订阅 /nav_path:
     - 0 点且带发送时间戳 -> 停止当前段并确认
     - 1 点  -> ROTATE (原地旋转)
     - 2 点  -> 首端 ROTATE (原地对准航线角 path_yaw) -> LOS
                (直线巡航, 可切 AVOID / ALIGN)
 """
 
+import json
+import os
 import math
+from multi_robot_navigation.core.omni import OmniLOS
 import time
 import numpy as np
 from sensor_msgs.msg import PointCloud2
@@ -46,6 +50,7 @@ class NavController(Node):
         super().__init__("nav_controller")
 
         self.global_frame = self.declare_parameter('global_frame', 'map').value
+        self.omni = self.declare_parameter('omni', False).value
         self.tf_timeout = self.declare_parameter('tf_timeout', 0.0).value
         cfg = load_yaml_config()
         nav_cfg = cfg.get("NavController", {})
@@ -54,6 +59,9 @@ class NavController(Node):
         los_cfg = cfg.get("LosController", {})
         avd_cfg = cfg.get("AvoidController", {})
 
+        self.omni_cfg = los_cfg
+        self.operations = json.loads(os.environ.get('BR_OPERATIONS', '[]')) if self.omni else []
+        self.track = None
         self.dt = float(nav_cfg.get("control_period", 0.05))
         self.arrive_n = int(nav_cfg.get("arrive_n", 5))
         self.tf_offset_x = float(avd_cfg.get("tf_offset_x", 0.4))
@@ -191,6 +199,26 @@ class NavController(Node):
         self._last_pose = None
         self._progress = None
         n = len(msg.poses)
+
+        if self.omni:
+            if n != 2:
+                self.get_logger().error("OMNI 需要两点段，同点可转向")
+                return
+            start, goal = msg.poses[0].pose, msg.poses[1].pose
+            q = goal.orientation
+            origin = (start.position.x, start.position.y)
+            target = (goal.position.x, goal.position.y, goal.position.z, quaternion_to_yaw(q))
+            if (not all(map(math.isfinite, origin + target))
+                    or not math.isclose(math.hypot(q.x, q.y, q.z, q.w), 1., abs_tol=.001)):
+                self.get_logger().error("OMNI 无效路径")
+                return
+            self.track = OmniLOS(origin, target, self.operations, self.omni_cfg, self.dt, self.arrive_n)
+            self.mode = "OMNI"
+            self._segment_id = token
+            self.is_active = True
+            self.is_paused = False
+            self._last_tel = float("-inf")
+            return
 
         if n == 1:
             self._segment_id = token
@@ -360,6 +388,7 @@ class NavController(Node):
         except Exception as exc:
             self._tf_error = f"TF 查询失败 {type(exc).__name__} {exc}"
             return None
+        self.pose_stamp = rclpy.time.Time.from_msg(t.header.stamp).nanoseconds
         p = t.transform.translation
         yaw = quaternion_to_yaw(t.transform.rotation)
         return p.x, p.y, p.z, yaw
@@ -427,6 +456,24 @@ class NavController(Node):
             self.y_ctrl.reset()
             self.avoid_ctrl.reset()
             self.get_logger().info("连续三帧通行，重新起步")
+
+        if self.omni:
+            if self.guard and not self._cloud_fresh():
+                self._hold("障碍点云异常", self._cloud_detail)
+                return
+            if self.guard and inside_body(self.guard_xy):
+                self._hold("车身范围有障碍", self._body_detail)
+                return
+            previous = self._last_vx, self._last_vy, self._last_wz
+            cmd, done = self.track.step(pose, previous, self.pose_stamp)
+            if done:
+                self._finish(self.track.status)
+            else:
+                self._publish(*cmd)
+                if time.monotonic() - self._last_tel >= .5:
+                    self._last_tel = time.monotonic()
+                    self.get_logger().info(self.track.status)
+            return
 
         cur_x, cur_y, cur_z, cur_yaw = pose
 
@@ -687,6 +734,8 @@ class NavController(Node):
         self.cmd_pub.publish(cmd)
 
     def _publish_stop(self):
+        if self.track is not None:
+            self.track.count = 0
         self._last_vx = self._last_vy = self._last_wz = 0.0
         self.cmd_pub.publish(Twist())
 

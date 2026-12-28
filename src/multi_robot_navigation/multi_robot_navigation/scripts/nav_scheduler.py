@@ -21,6 +21,7 @@ class NavScheduler(Node):
     def __init__(self, graph_data: TopologyGraphData):
         super().__init__('nav_scheduler')
         self.global_frame = self.declare_parameter('global_frame', 'map').value
+        self.omni = self.declare_parameter('omni', False).value
         self.tf_timeout = self.declare_parameter('tf_timeout', 0.0).value
         self.planner = TopologyPlanner(graph_data, self.global_frame)
 
@@ -121,7 +122,12 @@ class NavScheduler(Node):
             self.get_logger().error('❌ 空路径')
             return
 
-        if restarting or self.global_frame == 'field':
+        if self.omni and self.global_frame == 'field':
+            # Field planner appends a duplicate goal for legacy final rotation.
+            if len(path_msg.poses) > 2:
+                path_msg.poses.pop()
+            path_msg.poses[0] = pose
+        elif restarting or self.global_frame == 'field':
             # Planner's first point is a heading anchor, not a destination.
             # Keep all actual waypoints and the final orientation segment.
             if len(path_msg.poses) == 2:
@@ -159,7 +165,7 @@ class NavScheduler(Node):
             p2 = poses[i + 1]
             dx = p2.pose.position.x - p1.pose.position.x
             dy = p2.pose.position.y - p1.pose.position.y
-            if math.hypot(dx, dy) < 1e-6:
+            if not self.omni and math.hypot(dx, dy) < 1e-6:
                 self.path_segments.append(
                     self._make_segment_1p(path_msg.header, p2))
             else:

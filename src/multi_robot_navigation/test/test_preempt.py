@@ -226,3 +226,27 @@ def test_lock_diagnostic(pair, case):
     assert len(events)==3 and events[0]==events[2]==0.
     assert all(part in events[1] for part in ['[锁停]','段=', '模式=', '最近有效 field=',*expected]),events
     print(events[1])
+
+
+def test_omni_preempt_and_finish_at_same_node(pair):
+    s, c, tf, done, speeds, goal, wait = pair
+    s.omni = c.omni = True
+    s.global_frame = c.global_frame = s.planner.frame = 'field'
+    for name in s.planner.graph.graph.nodes:
+        s.planner.graph.graph.nodes[name].update(s.planner.graph.get_node_pose(name))
+    tf.return_value.header.frame_id = 'field'
+    tf.return_value.pose.position.x = 4.
+    c.operations = [dict(goal=[4., 0., 0., 0.], tool='earth',
+                         offset=[-.8, 0.], target=[3.2, 0., 0.])]
+
+    def feedback():
+        c.pose_stamp = time.monotonic_ns()
+        return 4., 0., 0., 0.
+
+    with patch.object(c, '_get_pose', side_effect=feedback):
+        goal.publish(String(data='B'))
+        wait(lambda: s.task_name == 'B' and c.track is not None)
+        assert c.track.tool == 'earth'
+        assert [len(seg.poses) for seg in s.path_segments] == [2]
+        wait(lambda: done and speeds and speeds[-1] == Twist())
+        assert done == ['B'] and not c.is_active

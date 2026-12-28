@@ -12,6 +12,7 @@ import numpy as np
 import yaml
 
 from .geometry import digest, pose, xyzrpy
+from .survey import operation_node, operation_table
 from .survey import anchored, generate, observed, solve, tower_targets, transform, write_safe
 
 
@@ -173,7 +174,8 @@ def main():
     while True:
         print('\n1 停车打点  2 在录列表  3 删除在录点  4 保存地图\n'
               '5 两点标定＋独立检查  6 推算全部目标  7 导入候选节点  8 核验连边\n'
-              '9 录入启动位姿  10 生成四个建塔操作位  11 添加已知目标  12 单位姿＋远点校验  0 退出')
+              '9 录入启动位姿  10 生成四个建塔操作位  11 添加已知目标  12 单位姿＋远点校验\n'
+              '13 前天空 / 后双大地操作位  0 退出')
         try:
             cmd = input('选择 > ').strip()
             if cmd=='0':
@@ -231,6 +233,37 @@ def main():
                 if input(f'写入 {name} {values}（米、弧度）？输入 SAVE > ')=='SAVE':
                     (data if cmd=='9' else data['targets'])[name]=values
                     write_safe(path,yaml.safe_dump(data,allow_unicode=True),replace=True)
+            elif cmd=='13':
+                key = choose('操作目标', [*catalog['towers'], '自定义'])
+                if key == '自定义':
+                    prefix = input('目标名 > ').strip()
+                    if not prefix or not prefix.replace('_','').isalnum():
+                        raise ValueError('名称仅用字母、数字、中文和下划线')
+                    target = numbers('field 目标 X Y 及底盘支撑面 Z（米）', 3)
+                else:
+                    prefix, target = 'L2_'+key, catalog['towers'][key]
+                angle, = numbers('夹爪伸出方向相对 field +X 逆时针角度（度）', 1)
+                tools = yaml.safe_load((cfg/'robot.yaml').read_text())['tools']
+                options = {}
+                for tool in ('sky', 'earth'):
+                    name = prefix+'_'+tool
+                    options[name] = operation_node(tools, tool, target, math.radians(angle))
+                    print(name, '底盘 xyz/rpy（米、弧度）', xyzrpy(transform(options[name])))
+                name = choose('只导入实测核验过的操作位', options)
+                old = graph['nodes'].get(name)
+                if old and 'operation' not in old:
+                    raise ValueError('与已有普通节点同名')
+                if old == options[name]:
+                    print('操作位未变化')
+                    continue
+                graph['nodes'][name] = options[name]
+                # Validate this replacement even when other tools await recalibration.
+                operation_table(graph, tools, only=name)
+                links = [e for e in graph['edges'] if name in (e['from'], e['to'])]
+                print('将移除需重新核验的旧边', links)
+                if input('已核对实测距离、朝向、净空，确认写入输入 SAVE > ') == 'SAVE':
+                    graph['edges'] = [e for e in graph['edges'] if e not in links]
+                    save_graph(topo, graph)
             elif cmd=='12':
                 single_pose(folder,catalog,graph,starts,limit)
             elif cmd=='10':
