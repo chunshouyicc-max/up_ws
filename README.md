@@ -4,6 +4,8 @@
 
 ROS 2 Jazzy。MID-360 → FAST-LIO2 → 已有地图 Localizer 或在线 PGO → field → 同层拓扑规划 → 麦克纳姆轮全向 LOS 与前后夹爪对准预览。下位机固件独立维护。只提供预览和本机通信实验，不直接驱动实体车。
 
+[连续全向控制仿真对比](docs/motion_comparison.md) · `./run.sh compare` 可复跑 140 组配对实验。
+
 ## 运行关系
 
 - 建图时同步处理点云和里程计。停车窗口在连续 odom 内平均位置和同半球四元数。相对位姿为 inverse(odom_from_key) × odom_from_base。保存时以同一份关键帧优化结果生成 PCD 和 map_from_key × key_from_base。

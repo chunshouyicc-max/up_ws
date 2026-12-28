@@ -16,11 +16,41 @@ def project(xyz, base_from_imu):
     return pts[use,:2]
 
 
+BODY_HALF = .35
+PADDED_HALF = .40
+EXIT_SPEED = .10
+
+
+def separating(xy, vx, vy, wz):
+    """Only pure translation strictly increasing distance from every margin hit."""
+    if wz != 0. or not len(xy):
+        return False
+    nearby = xy[np.max(abs(xy), axis=1) <= PADDED_HALF]
+    if not len(nearby):
+        return False
+    # Signed vector from closest point of the actual square to each obstacle.
+    # Squared distance to this convex square is convex along a straight motion.
+    normals = nearby - np.clip(nearby, -BODY_HALF, BODY_HALF)
+    return bool(np.all(normals[:, 0]*vx + normals[:, 1]*vy < -1e-10))
+
+
+def limit_exit(xy, cmd):
+    vx, vy, wz = cmd
+    speed = math.hypot(vx, vy)
+    if speed > EXIT_SPEED and separating(xy, *cmd):
+        ratio = EXIT_SPEED/speed
+        return vx*ratio, vy*ratio, 0.
+    return cmd
+
+
 def blocked(xy,vx,vy,wz,horizon=.55):
     """Sample a 70 cm square with 5 cm margin along a constant body twist."""
     speed = math.hypot(vx,vy)
     if not len(xy) or (speed == 0 and wz == 0):
         return False
+    if speed <= EXIT_SPEED+1e-9 and separating(xy, vx, vy, wz):
+        # Only exempt those initially in the buffer, never other obstacles.
+        xy = xy[np.max(abs(xy), axis=1) > PADDED_HALF]
     steps = math.ceil((speed+.57*abs(wz))*horizon/.025)
     if steps>100:
         return True
@@ -53,13 +83,13 @@ class ObstacleWait:
         self.stamp = stamp
         self.clear_count = 0
 
-    def check(self, xy, stamp, now):
+    def check(self, xy, stamp, now, *, current=None):
         if now-self.started >= 2.0:
             return 'lock'
         if stamp <= self.stamp:
             return 'wait'
         self.stamp = stamp
-        if inside_body(xy):
+        if inside_body(xy if current is None else current):
             return 'lock'
         if blocked(xy,*self.command):
             self.clear_count = 0
@@ -69,9 +99,6 @@ class ObstacleWait:
             self.command = None
             return 'clear'
         return 'wait'
-
-
-BODY_HALF = .35
 
 
 def body_mask(xy):
@@ -91,3 +118,26 @@ def body_detail(xy):
     return (f'base_link 最近命中点靠{side}侧 x={x:+.3f} m y={y:+.3f} m '
             f'距中心={math.hypot(x,y):.3f} m 命中={len(hits)}点 '
             f'车身半长/半宽={BODY_HALF:.2f} m')
+
+
+def approach_limit(xy, vx, vy, decel, latency=.15):
+    """Soft braking envelope along a translation. The twist sweep still runs."""
+    speed = math.hypot(vx, vy)
+    if not len(xy) or speed < 1e-8:
+        return math.inf
+    # Ray/box slab intersection expressed in metres travelled along this direction.
+    entry, exit_ = -math.inf, math.inf
+    for coord, unit in zip(xy.T, (vx/speed, vy/speed)):
+        if abs(unit) < 1e-8:
+            exit_ = np.where(abs(coord) > PADDED_HALF, -math.inf, exit_)
+        else:
+            center = coord/unit
+            half = PADDED_HALF/abs(unit)
+            entry = np.maximum(entry, center-half)
+            exit_ = np.minimum(exit_, center+half)
+    ahead = entry[(entry > 0) & (entry <= exit_)]
+    if not len(ahead):
+        return math.inf
+    b = decel*latency
+    # Nonzero floor lets the directional guard arbitrate the last centimetres.
+    return max(.06, math.sqrt(b*b+2*decel*float(ahead.min()))-b)

@@ -175,7 +175,7 @@ def main():
         print('\n1 停车打点  2 在录列表  3 删除在录点  4 保存地图\n'
               '5 两点标定＋独立检查  6 推算全部目标  7 导入候选节点  8 核验连边\n'
               '9 录入启动位姿  10 生成四个建塔操作位  11 添加已知目标  12 单位姿＋远点校验\n'
-              '13 前天空 / 后双大地操作位  0 退出')
+              '13 前天空 / 后双大地操作位  14 设置途经行为  0 退出')
         try:
             cmd = input('选择 > ').strip()
             if cmd=='0':
@@ -220,6 +220,10 @@ def main():
                 if any({e['from'],e['to']}=={a,b} for e in graph['edges']):
                     raise ValueError('边已存在')
                 if input(f'{a} ↔ {b} 已双向实测通行？输入 VERIFIED > ')=='VERIFIED':
+                    for endpoint in (a,b):
+                        if graph['nodes'][endpoint].get('transit') == 'pass':
+                            graph['nodes'][endpoint]['transit'] = 'auto'
+                            print(endpoint, '新增连边，转弯通过权限重置为 auto')
                     graph['edges'].append({'from':a,'to':b,'cost':float(np.linalg.norm(d[:2])),'verified':True})
                     save_graph(topo,graph)
             elif cmd in ('9','11'):
@@ -233,6 +237,17 @@ def main():
                 if input(f'写入 {name} {values}（米、弧度）？输入 SAVE > ')=='SAVE':
                     (data if cmd=='9' else data['targets'])[name]=values
                     write_safe(path,yaml.safe_dump(data,allow_unicode=True),replace=True)
+            elif cmd=='14':
+                name = choose('选择中间节点', graph['nodes'])
+                item = graph['nodes'][name]
+                if 'operation' in item:
+                    raise ValueError('夹爪操作位始终停车')
+                print('当前', item.get('transit', 'auto'))
+                mode = choose('auto 直线通过，pass 允许已核验的弯道通过，stop 停车',
+                              ('auto','pass','stop'))
+                if input('已核验该节点所有通行方向的转弯净空，输入 SAVE > ') == 'SAVE':
+                    item['transit'] = mode
+                    save_graph(topo,graph)
             elif cmd=='13':
                 key = choose('操作目标', [*catalog['towers'], '自定义'])
                 if key == '自定义':

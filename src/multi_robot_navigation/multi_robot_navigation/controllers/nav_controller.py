@@ -3,7 +3,7 @@
 """
 NavController — 统一导航控制器
 
-BR omni 模式用两点段同步控制平移与朝向。
+BR omni 模式用连续多点段同步控制平移与朝向。
 传统模式订阅 /nav_path:
     - 0 点且带发送时间戳 -> 停止当前段并确认
     - 1 点  -> ROTATE (原地旋转)
@@ -11,22 +11,25 @@ BR omni 模式用两点段同步控制平移与朝向。
                (直线巡航, 可切 AVOID / ALIGN)
 """
 
+from collections import deque
 import json
 import os
 import math
 from multi_robot_navigation.core.omni import OmniLOS
+from multi_robot_navigation.core.motion import BodyVelocity, ScanHistory
+from multi_robot_navigation.core.motion_log import MotionLog
 import time
 import numpy as np
 from sensor_msgs.msg import PointCloud2
 from sensor_msgs_py.point_cloud2 import read_points_numpy
-from multi_robot_navigation.core.sweep import project, blocked, ObstacleWait, inside_body, body_detail
+from multi_robot_navigation.core.sweep import project, blocked, ObstacleWait, inside_body, body_detail, limit_exit
 
 import rclpy
 from rclpy.node import Node
-from geometry_msgs.msg import Twist
+from geometry_msgs.msg import Twist, TwistStamped
 from nav_msgs.msg import Path
 from std_msgs.msg import Bool, String
-from tf2_ros import Buffer, TransformListener
+from tf2_ros import Buffer, TransformListener, TransformException
 
 from multi_robot_navigation.core.brake_core import (
     YawBrakeController,
@@ -59,7 +62,15 @@ class NavController(Node):
         los_cfg = cfg.get("LosController", {})
         avd_cfg = cfg.get("AvoidController", {})
 
-        self.omni_cfg = los_cfg
+        self.omni_cfg = dict(los_cfg)
+        if self.omni:
+            load = self.declare_parameter('payload', 'empty').value
+            factor = cfg['PayloadScale'][load]
+            if not 0 < factor <= 1:
+                raise ValueError('Invalid payload scale')
+            for key in ('ax','ayaw','vx_max','wz_max','jerk','yaw_jerk'):
+                self.omni_cfg[key] *= factor
+            self.get_logger().info(f'全向控制载荷 {load} 速度、加速度及 jerk 倍率 {factor}')
         self.operations = json.loads(os.environ.get('BR_OPERATIONS', '[]')) if self.omni else []
         self.track = None
         self.dt = float(nav_cfg.get("control_period", 0.05))
@@ -163,8 +174,20 @@ class NavController(Node):
 
         self.guard = self.declare_parameter("cloud_guard",False).value
         self.cloud_time = None
+        self.guard_xy = np.empty((0,2))
+        self.history_xy = np.empty((0,2))
+        self._pending_scans = deque(maxlen=4)
+        self.memory = ScanHistory(cfg['Motion']['memory_s'])
+        self.velocity = BodyVelocity()
+        self.measured = self.odom_stamp = self.wheels = None
+        folder = os.environ.get('BR_MOTION_LOG')
+        self.motion_log = MotionLog(folder, self.get_logger()) if self.omni and folder else None
+        if self.motion_log:
+            self.get_logger().info(f"运动日志 {self.motion_log.path}")
+            self.create_subscription(TwistStamped, '/br/preview/wheel_twist', self.wheel_cb, 1)
         self._tf_error = ""
         self._last_pose = None
+        self._last_pose_stamp = None
         self._cloud_error = "尚未收到点云"
         if self.guard:
             values = self.declare_parameter("base_from_imu",np.eye(4).flatten().tolist()).value
@@ -197,22 +220,27 @@ class NavController(Node):
         self._wait = ObstacleWait()
         self._fault = False
         self._last_pose = None
+        self._last_pose_stamp = None
         self._progress = None
         n = len(msg.poses)
 
         if self.omni:
-            if n != 2:
-                self.get_logger().error("OMNI 需要两点段，同点可转向")
+            if n < 2:
+                self.get_logger().error("OMNI 需要至少两点，同点可转向")
                 return
-            start, goal = msg.poses[0].pose, msg.poses[1].pose
-            q = goal.orientation
-            origin = (start.position.x, start.position.y)
-            target = (goal.position.x, goal.position.y, goal.position.z, quaternion_to_yaw(q))
-            if (not all(map(math.isfinite, origin + target))
-                    or not math.isclose(math.hypot(q.x, q.y, q.z, q.w), 1., abs_tol=.001)):
-                self.get_logger().error("OMNI 无效路径")
-                return
-            self.track = OmniLOS(origin, target, self.operations, self.omni_cfg, self.dt, self.arrive_n)
+            start = msg.poses[0].pose.position
+            origin = (start.x, start.y)
+            targets = []
+            for entry in msg.poses[1:]:
+                p, q = entry.pose.position, entry.pose.orientation
+                target = (p.x, p.y, p.z, quaternion_to_yaw(q))
+                if (not all(map(math.isfinite, origin + target))
+                        or not math.isclose(math.hypot(q.x, q.y, q.z, q.w), 1., abs_tol=.001)):
+                    self.get_logger().error("OMNI 无效路径")
+                    return
+                targets.append(target)
+            self.track = OmniLOS(origin, targets[-1], self.operations, self.omni_cfg,
+                                 self.dt, self.arrive_n, via=targets[:-1])
             self.mode = "OMNI"
             self._segment_id = token
             self.is_active = True
@@ -320,7 +348,7 @@ class NavController(Node):
         if self.is_paused:
             return
         self.is_paused = True
-        self._publish_stop()
+        self._publish_stop("PAUSE")
         self.get_logger().info("⏸️ 导航暂停")
 
     def resume_cb(self, msg: String):
@@ -346,7 +374,7 @@ class NavController(Node):
         self.get_logger().info("🛑 导航取消 -> IDLE")
 
     def _stop_segment(self):
-        self._publish_stop()
+        self._publish_stop("CANCEL")
         self._segment_id = ""
         self.is_active = False
         self.is_paused = False
@@ -398,7 +426,7 @@ class NavController(Node):
             return
 
         if self.is_paused:
-            self._publish_stop()
+            self._publish_stop("LOCK" if self._fault else "PAUSE")
             return
 
         pose = self._get_pose()
@@ -435,11 +463,15 @@ class NavController(Node):
                 self._progress = (x,y,z,yaw,now)
 
         self._last_pose = pose
+        if self.omni:
+            self._last_pose_stamp = self.pose_stamp
+            self._observe_motion()
         if self._wait.command is not None:
             if not self._cloud_fresh():
                 self._hold("障碍点云异常", self._cloud_detail)
                 return
-            state = self._wait.check(self.guard_xy,self.cloud_time.nanoseconds,time.monotonic())
+            state = self._wait.check(self._sweep_points(),self.cloud_time.nanoseconds,
+                                     time.monotonic(),current=self.guard_xy)
             if state == 'lock':
                 if inside_body(self.guard_xy):
                     self._hold("等待中车身范围有障碍", self._body_detail)
@@ -448,7 +480,7 @@ class NavController(Node):
                                f"连续清空={self._wait.clear_count}/3", self._cloud_detail)
                 return
             if state == 'wait':
-                self._publish_stop()
+                self._publish_stop('WAIT')
                 return
             self._progress = None
             self.los.reset()
@@ -465,7 +497,9 @@ class NavController(Node):
                 self._hold("车身范围有障碍", self._body_detail)
                 return
             previous = self._last_vx, self._last_vy, self._last_wz
-            cmd, done = self.track.step(pose, previous, self.pose_stamp)
+            cmd, done = self.track.step(pose, previous, self.pose_stamp,
+                                        measured=self.measured,
+                                        obstacles=self._sweep_points() if self.guard else None)
             if done:
                 self._finish(self.track.status)
             else:
@@ -656,7 +690,7 @@ class NavController(Node):
         return True
 
     def _finish(self, detail: str):
-        self._publish_stop()
+        self._publish_stop("ARRIVED")
         self.complete_pub.publish(String(data=self._segment_id))
         self._segment_id = ""
         self.is_active = False
@@ -676,6 +710,71 @@ class NavController(Node):
             ok = ok and self._cloud_fresh()
         self.ready_pub.publish(Bool(data=ok))
 
+    def wheel_cb(self, msg):
+        v = msg.twist
+        if msg.header.frame_id == 'base_link':
+            self.wheels = (rclpy.time.Time.from_msg(msg.header.stamp).nanoseconds,
+                           v.linear.x, v.linear.y, v.angular.z)
+
+    def _observe_motion(self):
+        # The rolling obstacle model and speed estimate must not inherit PGO jumps.
+        self.measured = self.odom_stamp = None
+        self.history_xy = np.empty((0,2))
+        now = self.get_clock().now().nanoseconds
+        try:
+            tf = self.tf_buffer.lookup_transform('odom', 'base_link', rclpy.time.Time())
+            ns = rclpy.time.Time.from_msg(tf.header.stamp).nanoseconds
+            if not -50000000 <= now-ns <= 250000000:
+                return
+            pose = self._planar(tf)
+            self.odom_stamp = ns
+            self.measured = self.velocity.update(ns, pose)
+            while self._pending_scans:
+                stamp, xy = self._pending_scans[0]
+                if stamp.nanoseconds > ns:
+                    break  # TF may arrive after the corresponding cloud.
+                self._pending_scans.popleft()
+                if now-stamp.nanoseconds >= self.memory.ttl:
+                    continue
+                try:
+                    source = self.tf_buffer.lookup_transform('odom','base_link',stamp)
+                    self.memory.add(stamp.nanoseconds, xy, self._planar(source))
+                except (TransformException, ValueError):
+                    continue  # Raw current scan still guards the robot.
+            self.history_xy = self.memory.query(now, pose)
+        except (TransformException, ValueError):
+            return
+
+    @staticmethod
+    def _planar(tf):
+        p = tf.transform.translation
+        pose = (p.x, p.y, quaternion_to_yaw(tf.transform.rotation))
+        if not all(map(math.isfinite, pose)):
+            raise ValueError('Invalid odom pose')
+        return pose
+
+    def _sweep_points(self):
+        if len(self.history_xy):
+            return np.concatenate((self.guard_xy, self.history_xy))
+        return self.guard_xy
+
+    def _record(self, state):
+        if self.motion_log is None or self.track is None or not self.is_active:
+            return
+        now = self.get_clock().now().nanoseconds
+        t = self.track
+        wheels = self.wheels if self.wheels and 0 <= now-self.wheels[0] < 150000000 else (None,)*4
+        odom = self.odom_stamp
+        if odom is not None and now-odom > 250000000:
+            odom = None
+        self.motion_log.add((now,self._segment_id,state,t.index+1,t.tool,
+                             self._last_pose_stamp,*(self._last_pose or (None,)*4),
+                             *t.goal,t.remaining,t.cross,t.look,
+                             self._last_vx,self._last_vy,self._last_wz,odom,
+                             *((self.measured if odom else None) or (None,)*3),*wheels,
+                             self.cloud_time.nanoseconds if self.cloud_time else None,
+                             len(self.history_xy),self.motion_log.dropped))
+
     def cloud_cb(self, msg):
         self.cloud_time = None
         if msg.header.frame_id != "body" or not msg.data:
@@ -685,6 +784,8 @@ class NavController(Node):
             points = read_points_numpy(msg,field_names=["x","y","z"],skip_nans=True)
             self.guard_xy = project(points.reshape(-1,3),self.base_from_imu)
             self.cloud_time = rclpy.time.Time.from_msg(msg.header.stamp)
+            if self.omni and self.memory.ttl:
+                self._pending_scans.append((self.cloud_time, self.guard_xy))
         except (ValueError,AssertionError,KeyError,TypeError) as exc:
             self._cloud_error = f"点云解析失败 {exc}"
 
@@ -698,7 +799,7 @@ class NavController(Node):
         return f"{body_detail(self.guard_xy)} {self._cloud_detail()}"
 
     def _hold(self, reason, diagnostic=None):
-        self._publish_stop()
+        self._publish_stop("LOCK")
         if self.global_frame == 'field':
             self._fault = self.is_paused = True
             detail = diagnostic() if diagnostic else ""
@@ -715,12 +816,15 @@ class NavController(Node):
             if not self._cloud_fresh():
                 self._hold("障碍点云异常", self._cloud_detail)
                 return
-            if blocked(self.guard_xy,vx,vy,wz):
+            points = self._sweep_points()
+            if self.omni:
+                vx, vy, wz = limit_exit(points, (vx,vy,wz))
+            if blocked(points,vx,vy,wz):
                 if inside_body(self.guard_xy):
                     self._hold("车身范围有障碍", self._body_detail)
                 else:
                     self._wait.begin((vx,vy,wz),self.cloud_time.nanoseconds,time.monotonic())
-                    self._publish_stop()
+                    self._publish_stop('WAIT')
                     self.get_logger().info("预测轨迹被占，短暂等待")
                 return
         self._last_vx = float(vx)
@@ -732,12 +836,14 @@ class NavController(Node):
         cmd.linear.y = self._last_vy
         cmd.angular.z = self._last_wz
         self.cmd_pub.publish(cmd)
+        self._record("TRACK")
 
-    def _publish_stop(self):
+    def _publish_stop(self, state="STOP"):
         if self.track is not None:
-            self.track.count = 0
+            self.track.stop()
         self._last_vx = self._last_vy = self._last_wz = 0.0
         self.cmd_pub.publish(Twist())
+        self._record(state)
 
     def _log_telemetry(self, cur_x, cur_y, cur_z, cur_yaw):
         now = time.monotonic()
@@ -829,6 +935,8 @@ class NavController(Node):
     def destroy_node(self) -> bool:
         if self.context.ok():
             self._publish_stop()
+        if self.motion_log is not None:
+            self.motion_log.close()
         return super().destroy_node()
 
 

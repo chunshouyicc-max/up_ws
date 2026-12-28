@@ -1,4 +1,12 @@
 # ===== NavController (全局) =====
+PayloadScale:
+  empty: 1.0
+  earth: 0.65  # uncalibrated preview, dual earth
+  sky: 0.75    # uncalibrated preview, single sky
+
+Motion:
+  memory_s: 0.40  # obstacle history in odom, 0 disables memory only
+
 NavController:
   control_period: 0.05         # 控制周期 [s]
   arrive_n: 5                  # 到位确认帧数 (所有控制器共用)
@@ -21,6 +29,15 @@ YBrakeController:
 
 # ===== LosController =====
 LosController:
+  # BR omni only. Legacy LOS keeps its original lookahead.
+  omni_look_min: 0.24       # m
+  omni_look_max: 0.65       # m
+  look_time: 0.55           # s, speed-dependent addition
+  cross_gain: 1.0           # shorten preview per metre of cross-track error
+  corner_radius: 0.030      # m, characteristic length for corner speed
+  jerk: 2.7                 # m/s^3, field vector
+  yaw_jerk: 20.0            # rad/s^3
+  feedback_gain: 0.2        # bounded velocity error correction
   ax: 0.2                      # 线加速度 [m/s^2] (slew + 末端减速 + brake_dist)
   ayaw: 1.0                    # 角加速度 [rad/s^2] (slew)
   vx_max: 1.2                  # 巡航速度 [m/s]

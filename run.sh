@@ -8,8 +8,8 @@ case "$SITE" in school|test|match) ;; *) echo '无效场地'; exit 2;; esac
 export BR_SITE="$SITE" BR_TEAM="$TEAM" BR_START="$START" BR_MAX_ERROR="$MAX_ERROR"
 action=${1:-}
 if [[ -z "$action" ]];then
-    echo "场地 $SITE  队伍 $TEAM  启动区 $START  模式 $MODE  MID-360 $SENSOR  D435 $CAMERA"
-    echo '1 建图  2 导航预览  3 打点与标定  4 保存地图  5 查看定位  6 选目标或取消  7 仅定位  8 TCP 本机自测  0 退出'
+    echo "场地 $SITE  队伍 $TEAM  启动区 $START  模式 $MODE  载荷 $PAYLOAD  MID-360 $SENSOR  D435 $CAMERA"
+    echo '1 建图  2 导航预览  3 打点与标定  4 保存地图  5 查看定位  6 选目标或取消  7 仅定位  8 TCP 本机自测  9 麦轮离线联调  10 旁听速度预览  11 控制器前后对比  0 退出'
     read -rp '选择 > ' action
 fi
 case "$action" in
@@ -21,8 +21,14 @@ case "$action" in
   6|goal) exec python3 -m br_bringup.menu goal ;;
   7|loc) mode=localization ;;
   8|link) exec python3 -m br_bringup.wire ;;
+  9|drive-test|10|drive-preview)
+    check="${BR_FIRMWARE:-$HOME/br_ws/BR-main}/Test/Mecanum/check.sh"
+    if [[ ! -x "$check" ]]; then echo "未找到本机下位机联调入口 $check，请检查 BR_FIRMWARE"; exit 2; fi
+    if [[ "$action" == 9 || "$action" == drive-test ]]; then exec "$check"; fi
+    exec "$check" observe ;;
+  11|compare) exec python3 tests/compare_motion.py ;;
   0) exit 0 ;;
   *) echo '请运行 ./run.sh 查看菜单';exit 2 ;;
 esac
 exec ros2 launch br_bringup br.launch.py "mode:=$mode" "site:=$SITE" "team:=$TEAM" \
-    "start:=$START" "sensor:=$SENSOR" "camera:=$CAMERA" "timeout:=$ICP_TIMEOUT"
+    "start:=$START" "sensor:=$SENSOR" "camera:=$CAMERA" "payload:=$PAYLOAD" "timeout:=$ICP_TIMEOUT"

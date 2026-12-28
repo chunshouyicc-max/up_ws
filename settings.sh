@@ -7,3 +7,4 @@ SENSOR=true         # 回放外部点云时设为 false
 CAMERA=false        # D435 仅采集
 ICP_TIMEOUT=5.0     # s
 MAX_ERROR=0.03      # m，场地标定拟合和独立检查各自最大残差
+PAYLOAD=empty       # empty / earth 后双大地 / sky 前单天空，预览限速

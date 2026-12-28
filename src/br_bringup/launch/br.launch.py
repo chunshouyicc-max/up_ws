@@ -90,6 +90,9 @@ def start(ctx):
         if not topo['nodes'] or not topo['edges']:
             raise ValueError('No commissioned field routes')
         operations = operation_table(topo, load(cfg/'robot.yaml').get('tools', {}))
+        for name, item in topo['nodes'].items():
+            if item.get('transit', 'auto') not in ('auto', 'pass', 'stop'):
+                raise ValueError(f'Invalid transit policy at {name}')
         for e in topo['edges']:
             cost = float(e.get('cost',1.0))
             if not np.isfinite(cost) or cost <= 0 or any(e[k] not in topo['nodes'] for k in ('from','to')):
@@ -98,9 +101,10 @@ def start(ctx):
                 raise ValueError('Only verified edges may enter control')
         for exe in ('nav_scheduler','nav_controller'):
             nodes.append(Node(package='multi_robot_navigation', executable=exe,
-                additional_env={'BR_TOPOLOGY':str(graph), 'BR_OPERATIONS':json.dumps(operations)},
+                additional_env={'BR_TOPOLOGY':str(graph), 'BR_OPERATIONS':json.dumps(operations),
+                                'BR_MOTION_LOG':str(root/'log'/'motion')},
                 parameters=[{'omni':True,'global_frame':'field','tf_timeout':0.35,
-                             'cloud_guard':a['guard']=='true',
+                             'cloud_guard':a['guard']=='true','payload':a['payload'],
                              'base_from_imu':np.linalg.inv(i_b).flatten().tolist()}],
                 remappings=[('/cmd_vel','/br/preview/cmd_vel')]))
     return nodes
@@ -108,7 +112,7 @@ def start(ctx):
 
 def generate_launch_description():
     choices = dict(mode=['mapping','localization','control','auto','slam'],site=['school','test','match'],
-                   team=['red','blue'],start=['ground1','ground2','l1'],
+                   team=['red','blue'],payload=['empty','earth','sky'],start=['ground1','ground2','l1'],
                    sensor=['false','true'],guard=['true','false'],camera=['false','true'])
     return LaunchDescription([DeclareLaunchArgument(k,default_value=v[0],choices=v)
                               for k,v in choices.items()]+[DeclareLaunchArgument('timeout', default_value='5.0'),OpaqueFunction(function=start)])

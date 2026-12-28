@@ -3,8 +3,9 @@ set -e
 cd "$(dirname "$0")"
 source ./env.sh
 export ROS_DOMAIN_ID=163 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
-python3 -m pytest -q tests/test_omni.py tests/test_field.py tests/test_workflow.py src/multi_robot_navigation/test/test_preempt.py
+python3 -m pytest -q tests/test_motion.py tests/test_drive_link.py tests/test_omni.py tests/test_field.py tests/test_workflow.py src/multi_robot_navigation/test/test_preempt.py
 python3 -m br_bringup.wire
+ROS_DOMAIN_ID=170 python3 tests/ros_motion.py
 ROS_DOMAIN_ID=162 python3 tests/mapping.py
 ROS_DOMAIN_ID=171 python3 tests/loop_points.py
 domain=163

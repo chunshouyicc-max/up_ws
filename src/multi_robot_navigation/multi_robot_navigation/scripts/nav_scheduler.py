@@ -14,6 +14,7 @@ from tf2_ros import Buffer, TransformListener
 from multi_robot_navigation.topology.topology_graph_data import TopologyGraphData
 from multi_robot_navigation.topology.topology_planner import TopologyPlanner
 from multi_robot_navigation.utils.nav_protocol import segment_id
+from multi_robot_navigation.core.route import groups
 from multi_robot_navigation.utils.tf_utils import get_current_pose
 
 
@@ -126,6 +127,7 @@ class NavScheduler(Node):
             # Field planner appends a duplicate goal for legacy final rotation.
             if len(path_msg.poses) > 2:
                 path_msg.poses.pop()
+                goal_names = goal_names[:-1]
             path_msg.poses[0] = pose
         elif restarting or self.global_frame == 'field':
             # Planner's first point is a heading anchor, not a destination.
@@ -157,20 +159,32 @@ class NavScheduler(Node):
                 display.append(n)
         self.get_logger().info(f'🧭 路径: {" -> ".join(display)}')
 
-        # 分割路径: 相邻两点重合 -> 1 个 pose (原地旋转); 否则 -> 2 个 pose (直线)
+        # BR 按需要停车的节点分组，旧控制器保留单点转向和两点直线。
         poses = path_msg.poses
         self.path_segments = []
-        for i in range(len(poses) - 1):
-            p1 = poses[i]
-            p2 = poses[i + 1]
-            dx = p2.pose.position.x - p1.pose.position.x
-            dy = p2.pose.position.y - p1.pose.position.y
-            if not self.omni and math.hypot(dx, dy) < 1e-6:
-                self.path_segments.append(
-                    self._make_segment_1p(path_msg.header, p2))
-            else:
-                self.path_segments.append(
-                    self._make_segment_2p(path_msg.header, p1, p2))
+        if self.omni and self.global_frame == 'field':
+            targets = [self.planner.graph.get_node_pose(name) for name in goal_names]
+            positions = [p.pose.position for p in poses]
+            try:
+                for first, last in groups(positions, targets):
+                    self.path_segments.append(Path(header=path_msg.header,
+                                                   poses=poses[first:last+1]))
+            except ValueError as exc:
+                self.get_logger().error(str(exc))
+                self.path_segments.clear()
+                return
+        else:
+            for i in range(len(poses) - 1):
+                p1 = poses[i]
+                p2 = poses[i + 1]
+                dx = p2.pose.position.x - p1.pose.position.x
+                dy = p2.pose.position.y - p1.pose.position.y
+                if not self.omni and math.hypot(dx, dy) < 1e-6:
+                    self.path_segments.append(
+                        self._make_segment_1p(path_msg.header, p2))
+                else:
+                    self.path_segments.append(
+                        self._make_segment_2p(path_msg.header, p1, p2))
 
         self.current_index = 0
         self.is_navigating = True
