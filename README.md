@@ -1,6 +1,6 @@
 # BR · ROBOCON 2027 上位机
 
-**[order.md — 启动、打点、换场、联调和测试](order.md)** · [选型与单网线通信草案](docs/engineering.md) · [TR 与 BR 双机对抗战术](docs/ROBOCON2027_双机对抗战术.md)
+**[order.md — 启动、打点、换场、联调和测试](order.md)** · [选型与单网线通信草案](docs/engineering.md) · [BR 比赛任务状态机](docs/BR比赛任务状态机.md) · [双机战术初稿](docs/ROBOCON2027_双机对抗战术.md)
 
 ROS 2 Jazzy。MID-360 → FAST-LIO2 → 已有地图 Localizer 或在线 PGO → field → 同层拓扑规划 → LOS 控制预览。下位机固件独立维护。只提供预览和本机通信实验，不直接驱动实体车。
 
