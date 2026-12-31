@@ -59,16 +59,16 @@ public:
             waypoint_service_ = create_service<interface::srv::Waypoint>("/pgo/waypoint",
                 [this](std::shared_ptr<interface::srv::Waypoint::Request> req,
                        std::shared_ptr<interface::srv::Waypoint::Response> res) {
-                    if (req->action == "list") res->success = true;
+                    if (req->action == "list" || req->action == "status") res->success = true;
                     else if (req->action == "delete") res->success = marks_.erase(req->name) == 1;
-                    else if (req->action == "record")
+                    else if (req->action == "record" || req->action == "replace")
                     {
                         timerCB();
-                        res->message = sample(req->name);
+                        res->message = sample(req->name, req->action == "replace");
                         res->success = res->message.empty();
                     }
                     if (res->message.empty()) res->message = res->success ? "OK" : "Invalid request or unknown point";
-                    for (const auto &entry : marks_) res->names.push_back(entry.first);
+                    snapshot(*res, req->action != "status");
                 });
             record_sub_ = create_subscription<std_msgs::msg::String>("/record_point", 10,
                 [this](std_msgs::msg::String::SharedPtr msg) { record(msg->data); });
@@ -280,12 +280,9 @@ public:
         return m;
     }
 
-    // Average a stationary window in continuous odom, never across map corrections.
-    std::string sample(const std::string &name)
+    // Use the same stationary gate for the dashboard and for recording.
+    std::string stationary(Eigen::Matrix4d &rel)
     {
-        if (marks_.count(name) || name.empty() || name.size() > 96 ||
-            name.find_first_not_of(" \t\n\r") == std::string::npos)
-            return "Invalid or duplicate name";
         if (history_.size() < 4 || latest_.second - history_.front().second < 0.28)
             return "Wait for a stationary scan window";
         double age = now().seconds() - latest_.second;
@@ -308,9 +305,54 @@ public:
         if (keys.empty()) return "No keyframe";
         const auto &k = keys.back();
         const auto avg = transform(Eigen::Quaterniond(sum.normalized()).toRotationMatrix(), mean/history_.size());
-        Eigen::Matrix4d rel = transform(k.r_local,k.t_local).inverse()*avg*body_from_base_;
+        rel = transform(k.r_local,k.t_local).inverse()*avg*body_from_base_;
         if (!rel.allFinite()) return "Invalid pose";
-        marks_.emplace(name, Mark{keys.size()-1,latest_.second,rel});
+        return {};
+    }
+
+    void snapshot(interface::srv::Waypoint::Response &out, bool details)
+    {
+        const auto &keys = m_pgo->keyPoses();
+        out.frame = m_node_config.map_frame;
+        out.key_count = keys.size();
+        out.loop_count = m_pgo->historyPairs().size();
+        out.window_scans = history_.size();
+        Eigen::Matrix4d unused;
+        out.stationary_error = stationary(unused);
+        auto append = [](auto &dest, const Eigen::Matrix4d &m) {
+            for (int i=0; i<4; ++i)
+                for (int j=0; j<4; ++j) dest.push_back(m(i,j));
+        };
+        if (!keys.empty() && !history_.empty())
+        {
+            out.latest_stamp = latest_.second;
+            append(out.current_pose, transform(m_pgo->offsetR(),m_pgo->offsetT()) *
+                   transform(latest_.r,latest_.t) * body_from_base_);
+        }
+        for (const auto &[name, mark] : marks_)
+        {
+            out.names.push_back(name);
+            if (!details) continue;
+            const auto &k = keys.at(mark.index);
+            out.keys.push_back(mark.index);
+            out.scans.push_back(mark.scans);
+            out.stamps.push_back(mark.time);
+            append(out.poses, transform(k.r_global,k.t_global)*mark.relative);
+        }
+    }
+
+    std::string sample(const std::string &name, bool replace)
+    {
+        if (name.empty() || name.size() > 96 || name.find_first_not_of(" \t\n\r") == std::string::npos)
+            return "Invalid name";
+        if (replace && !marks_.count(name)) return "Unknown point";
+        if (!replace && marks_.count(name)) return "Duplicate name";
+        Eigen::Matrix4d rel;
+        auto error = stationary(rel);
+        if (!error.empty()) return error;
+        const auto &keys = m_pgo->keyPoses();
+        // Keep the original anchor intact until every validation has passed.
+        marks_.insert_or_assign(name, Mark{keys.size()-1,latest_.second,rel,history_.size()});
         RCLCPP_INFO(get_logger(),"Recorded %s with %zu scans",name.c_str(),history_.size());
         return {};
     }
@@ -401,6 +443,7 @@ public:
                 item["keyframe"] = mark.index;
                 item["keyframe_time"] = k.time;
                 item["stamp"] = mark.time;
+                item["scans"] = mark.scans;
                 item["key_from_base"] = matrixRows(mark.relative);
                 item["map_from_base"] = matrixRows(transform(k.r_global,k.t_global)*mark.relative);
                 encoded << YAML::Key << YAML::DoubleQuoted << name << YAML::Value << item;
@@ -425,7 +468,7 @@ public:
     }
 
 private:
-    struct Mark { size_t index; double time; Eigen::Matrix4d relative; };
+    struct Mark { size_t index; double time; Eigen::Matrix4d relative; size_t scans = 1; };
     std::map<std::string,Mark> marks_;
     PoseWithTime latest_{};
     std::deque<PoseWithTime> history_;

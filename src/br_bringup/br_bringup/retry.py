@@ -377,7 +377,7 @@ class Rehearsal(Node):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode', choices=['auto','localization','slam','odom'],default='auto')
-    parser.add_argument('--team', choices=['red','blue'],default='red')
+    parser.add_argument('--team', choices=['red','blue'],default='blue')
     parser.add_argument('--start', choices=ZONES,default='ground1')
     parser.add_argument('--return-to', choices=ZONES)
     parser.add_argument('--site', choices=['school','test','match'],default='school')

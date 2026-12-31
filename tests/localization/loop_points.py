@@ -79,7 +79,25 @@ try:
     assert not mark_request('record','unstable').success
     for _ in range(6):
         send(pos+[.08,0.,0.],0)
-    assert mark_request('record','stationary').success
+    first = mark_request('record','stationary')
+    assert first.success and first.keys[0] == 11 and first.scans[0] >= 4
+    assert not mark_request('replace','absent').success
+    status = mark_request('status','')
+    assert status.key_count == 12 and not status.stationary_error
+    assert len(status.current_pose) == 16 and status.loop_count == 0
+    send(pos+[.16,0.,0.],0)
+    refused = mark_request('replace','stationary')
+    assert not refused.success and refused.poses == first.poses and refused.stamps == first.stamps
+    for _ in range(6):
+        send(pos+[.16,0.,0.],0)
+    replaced = mark_request('replace','stationary')
+    assert replaced.success and replaced.stamps[0] > first.stamps[0]
+    assert list(replaced.names) == ['stationary']
+    np.testing.assert_allclose(np.array(replaced.poses).reshape(4,4)[:3,3] -
+                               np.array(first.poses).reshape(4,4)[:3,3], [.08,0.,0.], atol=1e-6)
+    for _ in range(7):
+        send(pos+[.08,0.,0.],0)
+    print('PASS live status, failed replace retains anchor, successful replace')
     assert not mark_request('record','stationary').success
     assert 'stationary' in mark_request('list','').names
     assert mark_request('delete','stationary').success
@@ -99,6 +117,12 @@ try:
         assert data['loop_count']==1, data
         assert set(data['points']) == {'B','legacy'}
         b=data['points']['B']
+        details=mark_request('list','')
+        idx=list(details.names).index('B')
+        assert details.loop_count == 1 and details.scans[idx] == b['scans']
+        np.testing.assert_allclose(np.array(details.poses).reshape(-1,4,4)[idx], b['map_from_base'])
+        assert details.stationary_error
+        assert not mark_request('replace','B').success
         assert b['keyframe']==11,b
         key=np.eye(4)
         row=(path/'poses.txt').read_text().splitlines()[11].split()

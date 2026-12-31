@@ -164,7 +164,7 @@ def start(ctx):
 
 def generate_launch_description():
     choices = dict(wide_retry=['false','true'],process_on_input=['false','true'], mode=['mapping','localization','control','auto','slam','odom'],site=['school','test','match'],
-                   team=['red','blue'],payload=['empty','earth','sky'],start=['ground1','ground2','l1'],
+                   team=['blue','red'],payload=['empty','earth','sky'],start=['ground1','ground2','l1'],
                    lio_config=['lio.yaml','mid360_03.yaml','mid360_03_xy.yaml','mid360_03_xyz.yaml','mid360_03_single.yaml','mid360_03_front.yaml','mid360_03_seed.yaml'],
                    sensor=['false','true'],guard=['true','false'],camera=['false','true'])
     return LaunchDescription([DeclareLaunchArgument(k,default_value=v[0],choices=v)

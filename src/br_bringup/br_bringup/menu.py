@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 import yaml
 
+from .point_ui import live, monitor, point_name, pick
 from .geometry import digest, pose, xyzrpy
 from .survey import operation_node, operation_table
 from .survey import anchored, generate, observed, solve, tower_targets, transform, write_safe
@@ -33,29 +34,6 @@ def numbers(prompt,n):
     if len(v)!=n or not np.isfinite(v).all():
         raise ValueError(f'需要 {n} 个有限数字')
     return v
-
-
-def live(action, name=''):
-    import rclpy
-    from interface.srv import Waypoint
-    rclpy.init()
-    n = rclpy.create_node('br_point_menu')
-    try:
-        client = n.create_client(Waypoint,'/pgo/waypoint')
-        if not client.wait_for_service(timeout_sec=3):
-            raise ValueError('请先在另一终端启动建图')
-        future = client.call_async(Waypoint.Request(action=action,name=name))
-        rclpy.spin_until_future_complete(n,future,timeout_sec=4)
-        if not future.done():
-            raise ValueError('未收到确认，请查询列表后再操作')
-        result = future.result()
-        if not result.success:
-            raise ValueError(result.message)
-        print('已确认，当前点位',list(result.names))
-        return list(result.names)
-    finally:
-        n.destroy_node()
-        rclpy.try_shutdown()
 
 
 def survey(folder, catalog, graph, starts, limit):
@@ -162,6 +140,12 @@ def main():
     start = os.environ['BR_TEAM']+'_'+os.environ['BR_START']
     limit = float(os.environ['BR_MAX_ERROR'])
     print('当前地图',folder,'启动位',start)
+    if sys.argv[1:]==['monitor']:
+        try:
+            monitor()
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        return
     if sys.argv[1:]==['goal']:
         graph = json.loads(topo.read_text())
         target = choose('选择已核验的目标',['取消导航',*graph['nodes']])
@@ -172,10 +156,11 @@ def main():
                         'std_msgs/msg/String',json.dumps(dict(data=target))],check=True)
         return
     while True:
-        print('\n1 停车打点  2 在录列表  3 删除在录点  4 保存地图\n'
+        print('\n1 停车打点  2 在录明细  3 删除在录点  4 保存地图\n'
               '5 两点标定＋独立检查  6 推算全部目标  7 导入候选节点  8 核验连边\n'
               '9 录入启动位姿  10 生成四个建塔操作位  11 添加已知目标  12 单位姿＋远点校验\n'
-              '13 前天空 / 后双大地操作位  14 设置途经行为  0 退出')
+              '13 前天空 / 后双大地操作位  14 设置途经行为\n'
+              '15 同名重打  16 实时位姿监看  0 退出')
         try:
             cmd = input('选择 > ').strip()
             if cmd=='0':
@@ -184,10 +169,17 @@ def main():
             graph = json.loads(topo.read_text())
             starts = yaml.safe_load((cfg/'start_poses.yaml').read_text()) or {}
             if cmd=='1':
-                options = ['L1_pick','L1_climb_in','L2_climb_out','L2_NW_work','L2_NE_work',
-                           'L2_SW_work','L2_SE_work','中心操作位',start,*catalog['targets'],*graph['nodes'],'自定义']
-                name = choose('停稳约一秒，选底盘目标',dict.fromkeys(options))
-                live('record',input('点名 > ').strip() if name=='自定义' else name)
+                name = point_name(start, [*catalog['targets'], *graph['nodes']])
+                if name:
+                    live('record', name)
+            elif cmd=='15':
+                names = live('list')
+                if names:
+                    i = pick('选择要重打的在录点', names)
+                    if i >= 0 and input(f'停稳后输入 REPLACE 替换 {names[i]} > ') == 'REPLACE':
+                        live('replace', names[i])
+            elif cmd=='16':
+                monitor()
             elif cmd=='2':
                 live('list')
             elif cmd=='3':

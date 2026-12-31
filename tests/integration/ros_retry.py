@@ -50,7 +50,7 @@ def prepare(root, mapped):
     robot = yaml.safe_load((Path(os.environ['UP_WS'])/'field/robot.yaml').read_text())
     robot['base_from_lidar'] = [0.,0.,.6,0.,0.,0.]
     (field/'robot.yaml').write_text(yaml.safe_dump(robot))
-    (field/'start_poses.yaml').write_text('red_ground1: [0,0,0,0,0,0]\nred_ground2: [0.8,0,0,0,0,0]\n')
+    (field/'start_poses.yaml').write_text('blue_ground1: [0,0,0,0,0,0]\nblue_ground2: [0.8,0,0,0,0,0]\n')
     nodes = {k:dict(position=dict(x=x,y=0,z=0),orientation=dict(x=0,y=0,z=0,w=1))
              for k,x in [('A',0.),('B',.8),('C',1.6)]}
     edges = [{'from':a,'to':b,'verified':True} for a,b in [('A','B'),('B','C')]]

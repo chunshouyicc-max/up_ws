@@ -4,3 +4,16 @@ string name
 bool success
 string message
 string[] names
+# Live snapshot. Matrices are row-major, map <- base_link. Indices are zero-based.
+string frame
+uint64 key_count
+uint64 loop_count
+uint32 window_scans
+float64 latest_stamp
+string stationary_error
+float64[] current_pose
+# Parallel to names. poses contains 16 consecutive doubles per mark.
+uint64[] keys
+uint32[] scans
+float64[] stamps
+float64[] poses

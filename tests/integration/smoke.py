@@ -97,7 +97,7 @@ with tempfile.TemporaryDirectory() as tmp:
     msg=create_cloud(Header(frame_id='body'),fields,np.column_stack((xyz,np.ones(len(xyz)))).astype('f4'))
     nav_msg=create_cloud(Header(frame_id='body'),fields,
                          np.column_stack((near_xyz,np.ones(len(near_xyz)))).astype('f4'))
-    proc=subprocess.Popen(['ros2','launch','br_bringup','br.launch.py','mode:='+mode,'timeout:=0.001' if case=='timeout' else 'timeout:=5.0'],
+    proc=subprocess.Popen(['ros2','launch','br_bringup','br.launch.py','mode:='+mode,'team:=red','timeout:=0.001' if case=='timeout' else 'timeout:=5.0'],
                           env=dict(os.environ,UP_WS=tmp),start_new_session=True)
     try:
         start=time.monotonic()
