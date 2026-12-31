@@ -1,5 +1,7 @@
 # BR · ROBOCON 2027 上位机
 
+**[第一次遥控建图与打点，从这里开始](START_HERE.md)**
+
 本工程使用 Ubuntu 24.04 和 ROS 2 Jazzy。BR 从固定启动位出发，通过 MID-360 建图、定位、在 field 下规划同层路线，并计算麦轮三轴速度。默认只预览。D435 天空方块识别可独立显示或发布 ROS 2 观测。比赛决策、机构动作和行走尚未完成实车闭环验收。
 
 **[现场操作与全部菜单](order.md) · [测试索引](tests/README.md) · [USART2 固件接口](docs/USART2.md) · [工程选型和回环约束](docs/engineering.md)**
