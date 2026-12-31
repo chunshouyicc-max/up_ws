@@ -8,58 +8,21 @@ import numpy as np
 from .geometry import xyzrpy
 
 
-def groups(start, known):
-    team = start.split('_')[0]
-    side = 'E' if team == 'blue' else 'W'
-    zones = {team+'_ground1': '地面启动一', team+'_ground2': '地面启动二', team+'_l1': 'L1 重试'}
+def tasks(team='blue'):
     return [
-        ('地面', [('G_start_out','出发过渡'), ('G_stairs_in','阶梯入口'), ('G_transfer','传递区'),
-                  ('G_storage','储存区'), ('G_turn_01','转角一'), ('G_turn_02','转角二')]),
-        ('坡道', [('G_ramp_in','地面入口'), ('L1_ramp_out','L1 出口')]),
-        ('L1 平台', [('L1_pick','取物'), ('L1_handover','TR 后爪交接'), ('L1_wait','等待 TR'),
-                    ('L1_sky_pre','天空预抓取'), ('L1_climb_in','爬楼入口'),
-                    ('L1_tower_N'+side,'本方北塔'), ('L1_tower_S'+side,'本方南塔'), ('L1_observe','观察')]),
-        ('完整 L2', [('L2_climb_out','爬楼出口'), ('L2_NW_work','西北塔'), ('L2_NE_work','东北塔'),
-                    ('L2_SW_work','西南塔'), ('L2_SE_work','东南塔'), ('中心操作位','中心'),
-                    ('L2_observe','观察'), ('L2_exit','离开前停车')]),
-        ('公共区域', [('L1_public_N','北侧参考'), ('L1_public_S','南侧参考')]),
-        ('启动与重试', [(start, '当前启动位')] + [(k,v) for k,v in zones.items() if k != start]),
-        ('中间途经点', [('Via_01','途经一'), ('Via_02','途经二'), ('Avoid_01','备用绕行')]),
-        ('精度测试', [('A_return','返回起点'), ('B','检查 B'), ('C','检查 C'), ('D','检查 D'),
-                     ('Ref_01','参考一'), ('Ref_02','参考二'), ('Ref_03','参考三')]),
-        ('自定义', None),
-        ('已有目标与拓扑节点', [(k,'已有') for k in dict.fromkeys(known)]),
+        (team+'_ground1', '地面启动'),
+        ('G_ramp_in', '准备上坡'),
+        ('L1_ramp_out', '坡顶交界'),
+        ('L1_private_N', 'L1 私有北塔'),
+        ('L1_private_S', 'L1 私有南塔'),
+        ('L1_public_N', 'L1 公共北塔'),
+        ('L1_public_S', 'L1 公共南塔'),
+        ('L2_NW_work', 'L2 西北塔'),
+        ('L2_NE_work', 'L2 东北塔'),
+        ('L2_SW_work', 'L2 西南塔'),
+        ('L2_SE_work', 'L2 东南塔'),
+        (team+'_l1', 'L1 启动重试'),
     ]
-
-
-def pick(title, labels):
-    print(title)
-    for i, label in enumerate(labels, 1):
-        print(f' {i}. {label}')
-    while True:
-        value = input('编号（0 返回）> ').strip()
-        if value.isdecimal() and 0 <= int(value) <= len(labels):
-            return int(value)-1
-        print('无效编号，请重新选择')
-
-
-def point_name(start, known):
-    options = groups(start, known)
-    while True:
-        i = pick('选择打点区域', [k for k,_ in options])
-        if i < 0:
-            return None
-        label, items = options[i]
-        if items is None:
-            name = input('自定义点名（回车返回）> ').strip()
-            if name:
-                return name
-        elif items:
-            j = pick(label+' · 停稳约 1 秒再确认', [f'{text}  {key}' for key,text in items])
-            if j >= 0:
-                return items[j][0]
-        else:
-            print('尚无已知目标或拓扑节点')
 
 
 def pose_line(values):
@@ -79,9 +42,10 @@ def summary(result):
             f'{reason or "已稳定"}  {current}  t={result.latest_stamp:.3f}')
 
 
-def details(result):
-    for i, name in enumerate(result.names):
-        print(f'{i+1}. {name}  关键帧 #{result.keys[i]}  {result.scans[i]} 帧  '
+def details(result, slots):
+    numbers = {name: i for i, (name, _) in enumerate(slots, 1)}
+    for i, name in sorted(enumerate(result.names), key=lambda x: numbers.get(x[1],99)):
+        print(f'{numbers.get(name,"旧")}. {name}  关键帧 #{result.keys[i]}  {result.scans[i]} 帧  '
               f't={result.stamps[i]:.3f}  {pose_line(result.poses[16*i:16*i+16])}')
 
 
@@ -93,14 +57,14 @@ def connection():
     node = rclpy.create_node('br_point_menu')
     try:
         client = node.create_client(Waypoint, '/pgo/waypoint')
-        if not client.wait_for_service(timeout_sec=3):
-            raise ValueError('未连接 /pgo/waypoint，请先启动建图并核对 ROS 域')
 
         def request(action, name=''):
+            if not client.wait_for_service(timeout_sec=.35 if action=='status' else 2):
+                raise ValueError('未连接 PGO，请启动建图并核对 ROS 域')
             future = client.call_async(Waypoint.Request(action=action, name=name))
             rclpy.spin_until_future_complete(node, future, timeout_sec=4)
             if not future.done():
-                raise ValueError('未收到确认，先选 2 检查点名及时间戳再操作')
+                raise ValueError('未收到确认，先选 L 检查点名及时间戳再操作')
             result = future.result()
             if not result.success:
                 raise ValueError(result.message)
@@ -109,15 +73,6 @@ def connection():
     finally:
         node.destroy_node()
         rclpy.try_shutdown()
-
-
-def live(action, name=''):
-    with connection() as request:
-        result = request(action, name)
-        print('已确认，当前点位', list(result.names))
-        print(summary(result))
-        details(result)
-        return list(result.names)
 
 
 def monitor():
@@ -129,3 +84,78 @@ def monitor():
             if select.select([sys.stdin], [], [], .5)[0]:
                 sys.stdin.readline()
                 return
+
+
+def screen(slots, result, notice):
+    names = set(result.names) if result is not None else set()
+    count = sum(key in names for key,_ in slots)
+    rows = [f'BR 停车位  {slots[0][0]}   已记录 {count}/12' if result is not None
+            else 'BR 停车位  未连接，记录状态未知']
+    if result is not None:
+        rows.append(summary(result))
+    for i,(name,title) in enumerate(slots,1):
+        state = ('已记录' if name in names else '未记录') if result is not None else '未知'
+        rows.append(f'{i:2}. [{state}] {name:<16} {title}')
+    rows += ['R 重打   D 删除   L 明细   S 保存地图   0 退出',
+             '停稳约 1 秒后输入编号。塔位直接记录底盘停车姿态。', notice]
+    return '\n'.join(rows)
+
+
+def action(cmd, slots, request, save):
+    if cmd == 'L':
+        result = request('list')
+        print(summary(result))
+        details(result, slots)
+        input('回车返回 > ')
+        return ''
+    if cmd == 'S':
+        if not request('status').key_count:
+            return '还没有关键帧，未保存'
+        save()
+        return '保存成功，请核对 waypoints.yaml 后再停止建图'
+    number = input('任务编号（0 取消）> ').strip() if cmd in ('R','D') else cmd
+    if number == '0':
+        return '已取消'
+    if number not in {str(i) for i in range(1, len(slots)+1)}:
+        return '请输入 1～12 或 R / D / L / S / 0'
+    name = slots[int(number)-1][0]
+    operation = {'R':'replace','D':'delete'}.get(cmd,'record')
+    if operation != 'record':
+        before = request('list')
+        if name not in before.names:
+            return f'{name} 尚未记录'
+        i = list(before.names).index(name)
+        print(name, '原位姿', pose_line(before.poses[16*i:16*i+16]))
+        token = 'DELETE' if operation == 'delete' else 'REPLACE'
+        if input(f'确认 {name} 请输入 {token} > ').strip() != token:
+            return '已取消，保留原点'
+    result = request(operation, name)
+    if operation == 'delete':
+        return f'已删除 {name}'
+    i = list(result.names).index(name)
+    return (f'已确认 {name}  关键帧 #{result.keys[i]}  {result.scans[i]} 帧\n'
+            + pose_line(result.poses[16*i:16*i+16]))
+
+
+def dashboard(team, save):
+    import subprocess
+    slots = tasks(team)
+    tty = sys.stdin.isatty() and sys.stdout.isatty()
+    with connection() as request:
+        notice = ''
+        while True:
+            try:
+                state = request('status')
+                text = screen(slots, state, notice)
+            except ValueError as exc:
+                text = screen(slots, None, str(exc))
+            print(('\033[2J\033[H' if tty else '') + text, end='\n选择 > ', flush=True)
+            if tty and not select.select([sys.stdin], [], [], .5)[0]:
+                continue
+            line = sys.stdin.readline()
+            if not line or line.strip() == '0':
+                return
+            try:
+                notice = action(line.strip().upper(), slots, request, save)
+            except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+                notice = '操作未完成：' + str(exc)

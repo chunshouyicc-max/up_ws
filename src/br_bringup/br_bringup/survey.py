@@ -125,6 +125,8 @@ def generate(folder, catalog, graph):
         put(name,transform(n),'graph')
     for name,values in catalog['targets'].items():
         if name in candidates:
+            if graph['nodes'][name].get('recorded_base'):
+                continue
             if not np.allclose(transform(candidates[name]['field']),pose(values)):
                 raise ValueError('已导入的同名节点与模板冲突 '+name)
             continue

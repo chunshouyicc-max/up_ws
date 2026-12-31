@@ -11,10 +11,10 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-from .point_ui import live, monitor, point_name, pick
+from .point_ui import dashboard, monitor, tasks
 from .geometry import digest, pose, xyzrpy
 from .survey import operation_node, operation_table
-from .survey import anchored, generate, observed, solve, tower_targets, transform, write_safe
+from .survey import anchored, generate, observed, solve, transform, write_safe
 
 
 def choose(prompt, values):
@@ -43,7 +43,7 @@ def survey(folder, catalog, graph, starts, limit):
     rows = []
     free = dict(catalog['references'])
     # A measured base position can only be paired with the same base reference.
-    bases = {name:transform(n)[:3,3].tolist() for name,n in graph['nodes'].items()}
+    bases = {name:transform(n)[:3,3].tolist() for name,n in graph['nodes'].items() if not n.get('recorded_base')}
     for name,values in {**catalog['targets'],**starts}.items():
         position = list(values[:3])
         if name in bases and not np.allclose(bases[name],position):
@@ -85,7 +85,7 @@ def survey(folder, catalog, graph, starts, limit):
 def single_pose(folder,catalog,graph,starts,limit):
     sig=digest(folder/'map.pcd')
     marks=observed(folder)
-    known={name:transform(n) for name,n in graph['nodes'].items()}
+    known={name:transform(n) for name,n in graph['nodes'].items() if not n.get('recorded_base')}
     for name,values in {**catalog['targets'],**starts}.items():
         if name in known and not np.allclose(known[name],pose(values)):
             raise ValueError('同名位姿不一致 '+name)
@@ -155,12 +155,13 @@ def main():
         subprocess.run(['ros2','topic','pub','--once','--max-wait-time-secs','4',topic,
                         'std_msgs/msg/String',json.dumps(dict(data=target))],check=True)
         return
+    if sys.argv[1:] != ['field']:
+        dashboard(os.environ['BR_TEAM'], lambda: subprocess.run(
+            [str(root/'save_map.sh'), folder.name], check=True))
+        return
     while True:
-        print('\n1 停车打点  2 在录明细  3 删除在录点  4 保存地图\n'
-              '5 两点标定＋独立检查  6 推算全部目标  7 导入候选节点  8 核验连边\n'
-              '9 录入启动位姿  10 生成四个建塔操作位  11 添加已知目标  12 单位姿＋远点校验\n'
-              '13 前天空 / 后双大地操作位  14 设置途经行为\n'
-              '15 同名重打  16 实时位姿监看  0 退出')
+        print('\n场地管理（不采样） 5 两点标定＋检查  6 推算目标  7 导入实测停车位  8 核验连边\n'
+              '9 录入启动先验  11 添加已知目标  12 单位姿＋远点校验\n旧图维护 13 独立夹爪模板  14 旧节点通行行为  0 退出')
         try:
             cmd = input('选择 > ').strip()
             if cmd=='0':
@@ -168,27 +169,7 @@ def main():
             catalog = yaml.safe_load((cfg/'catalog.yaml').read_text())
             graph = json.loads(topo.read_text())
             starts = yaml.safe_load((cfg/'start_poses.yaml').read_text()) or {}
-            if cmd=='1':
-                name = point_name(start, [*catalog['targets'], *graph['nodes']])
-                if name:
-                    live('record', name)
-            elif cmd=='15':
-                names = live('list')
-                if names:
-                    i = pick('选择要重打的在录点', names)
-                    if i >= 0 and input(f'停稳后输入 REPLACE 替换 {names[i]} > ') == 'REPLACE':
-                        live('replace', names[i])
-            elif cmd=='16':
-                monitor()
-            elif cmd=='2':
-                live('list')
-            elif cmd=='3':
-                name=choose('删除哪个点',live('list'))
-                if input('输入 DELETE 确认 > ')=='DELETE':
-                    live('delete',name)
-            elif cmd=='4':
-                subprocess.run([str(root/'save_map.sh'),folder.name],check=True)
-            elif cmd=='5':
+            if cmd=='5':
                 survey(folder,catalog,graph,starts,limit)
             elif cmd in ('6','7'):
                 targets=generate(folder,catalog,graph)
@@ -199,9 +180,20 @@ def main():
                             print(frame,np.round(xyzrpy(transform(d[frame])),4))
                 print('结果',folder/'candidates.json')
                 if cmd=='7':
-                    name=choose('选实测可用的候选节点',[k for k in targets if k not in graph['nodes']])
-                    if input('已确认底盘可达和姿态正确？输入 ADD > ')=='ADD':
-                        graph['nodes'][name]=targets[name]['field']
+                    # Only import measured base poses, never a tower template or tool offset.
+                    marks = observed(folder)
+                    choices = [key for key,_ in tasks(os.environ['BR_TEAM']) if key in marks]
+                    name = choose('选实测停车位', choices)
+                    target = targets[name]
+                    measured = target.get('measured_field', target['field'])
+                    print('实际底盘 field 位姿（米、弧度）', xyzrpy(transform(measured)))
+                    exists = name in graph['nodes']
+                    token = 'UPDATE' if exists else 'ADD'
+                    if exists:
+                        print('更新同名节点会移除该点旧连边，请重新核验')
+                    if input(f'已确认实测停车位？输入 {token} > ')==token:
+                        graph['nodes'][name] = dict(measured, transit='stop', recorded_base=True)
+                        graph['edges'] = [e for e in graph['edges'] if name not in (e['from'], e['to'])]
                         save_graph(topo,graph)
             elif cmd=='8':
                 a=choose('起点',graph['nodes'])
@@ -232,8 +224,8 @@ def main():
             elif cmd=='14':
                 name = choose('选择中间节点', graph['nodes'])
                 item = graph['nodes'][name]
-                if 'operation' in item:
-                    raise ValueError('夹爪操作位始终停车')
+                if 'operation' in item or item.get('recorded_base'):
+                    raise ValueError('操作位和实测任务点始终停车')
                 print('当前', item.get('transit', 'auto'))
                 mode = choose('auto 直线通过，pass 允许已核验的弯道通过，stop 停车',
                               ('auto','pass','stop'))
@@ -273,13 +265,6 @@ def main():
                     save_graph(topo, graph)
             elif cmd=='12':
                 single_pose(folder,catalog,graph,starts,limit)
-            elif cmd=='10':
-                distance,deg=numbers('西北塔位中心至底盘中心实测距离（米）、停车时朝向塔心的 yaw（度）',2)
-                targets=tower_targets(catalog['towers'],distance,math.radians(deg))
-                print(yaml.safe_dump(targets))
-                if input('仅生成对称候选，确认更新四个模板输入 SAVE > ')=='SAVE':
-                    catalog['targets'].update(targets)
-                    write_safe(cfg/'catalog.yaml',yaml.safe_dump(catalog,allow_unicode=True),replace=True)
             else:
                 print('未知选项')
         except (OSError,ValueError,KeyError,TypeError,yaml.YAMLError,subprocess.CalledProcessError) as exc:

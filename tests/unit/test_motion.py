@@ -183,7 +183,7 @@ def test_point_menu_policy_and_edge_invalidation(tmp_path,monkeypatch):
     graph = {'nodes': {key:node(pose([i,0,0,0,0,0])) for i,key in enumerate('AB')}, 'edges':[]}
     path = field/'topology_map.json'
     path.write_text(json.dumps(graph))
-    monkeypatch.setattr(sys, 'argv', ['menu'])
+    monkeypatch.setattr(sys, 'argv', ['menu','field'])
     for k, v in dict(UP_WS=str(tmp_path), BR_SITE='school', BR_TEAM='red',
                      BR_START='ground1', BR_MAX_ERROR='.03').items():
         monkeypatch.setenv(k, v)

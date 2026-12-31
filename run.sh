@@ -11,14 +11,15 @@ export BR_COLOR_CALIB
 action=${1:-}
 if [[ -z "$action" ]];then
     echo "场地 $SITE  队伍 $TEAM  启动区 $START  模式 $MODE  载荷 $PAYLOAD  MID-360 $SENSOR  D435 $CAMERA"
-    echo '1 建图  2 导航预览  3 打点与标定  4 保存地图  5 查看定位  6 选目标或取消  7 仅定位  8 USART2 模拟自测  9 麦轮离线联调  10 旁听速度预览  11 控制器前后对比  12 实测边界  13 绕行联调  14 点云耗时  15 重试演练  16 重试自测  17 上场前检查  18 对抗决策仿真  19 双车动态对抗'
-    echo '20 串口零帧  21 串口导航源  22 串口驱动  23 校验权重  24 编译视觉  25 视觉自测  26 YOLO 显示  27 YOLO ROS  28 RGB-D 回放  29 标定采集  30 求解外参  31 底盘系回放  32 方块实测  33 实时打点监看  0 退出'
+    echo '1 建图  2 导航预览  3 固定停车打点  4 保存地图  5 查看定位  6 选目标或取消  7 仅定位  8 USART2 模拟自测  9 麦轮离线联调  10 旁听速度预览  11 控制器前后对比  12 实测边界  13 绕行联调  14 点云耗时  15 重试演练  16 重试自测  17 上场前检查  18 对抗决策仿真  19 双车动态对抗'
+    echo '20 串口零帧  21 串口导航源  22 串口驱动  23 校验权重  24 编译视觉  25 视觉自测  26 YOLO 显示  27 YOLO ROS  28 RGB-D 回放  29 标定采集  30 求解外参  31 底盘系回放  32 方块实测  33 实时打点监看  34 场地标定与拓扑  0 退出'
     read -rp '选择 > ' action
 fi
 case "$action" in
   1|map) mode=mapping ;;
   2|nav) mode="$MODE" ;;
   3|points) exec python3 -m br_bringup.menu ;;
+  34|field-menu) exec python3 -m br_bringup.menu field ;;
   33|point-status) exec python3 -m br_bringup.menu monitor ;;
   4|save) exec ./save_map.sh "$SITE" ;;
   5|status) exec ros2 topic echo /br/position_source --qos-durability transient_local ;;
