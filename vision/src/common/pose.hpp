@@ -8,6 +8,7 @@
 using Vec = cv::Vec3d;
 using Mat3 = cv::Matx33d;
 struct Frame {
+    std::string serial;
     cv::Mat color, depth; // aligned BGR8 and optical Z in meters
     Mat3 K;
     cv::Vec<double, 5> distortion{};

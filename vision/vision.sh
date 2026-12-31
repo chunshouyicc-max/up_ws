@@ -29,6 +29,7 @@ case "$1" in
         export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST ROS_DOMAIN_ID=192
         ctest --test-dir build/vision --no-tests=error --output-on-failure
         check_model "$model"
+        python3 -m pytest -q vision/test_calibration.py
         exec python3 vision/check.py "$bin" "$root" "${2:-}" ;;
 esac
 check_model "$model"

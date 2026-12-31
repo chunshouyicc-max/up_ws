@@ -23,7 +23,11 @@
 | BR 自主判断 | [任务状态机](docs/BR比赛任务状态机.md) · [双机战术](docs/ROBOCON2027_双机对抗战术.md) · [整场策略](docs/BR整场对抗策略.md) | [12 个脚本场景](docs/BR对抗仿真结果.md) 与 [决策仿真](docs/BR自主决策仿真.md)，不驱动机构 |
 | 180 秒动态对抗 | [配对实验](docs/duel/README.md) · [复盘文件](docs/duel/replay.html) | 下载 HTML 到本地打开。统计只解释仿真模型内表现 |
 | 下位机 | [USART2](docs/USART2.md) · `./run.sh link` | 普通预览与串口隔离。固件组完成接管和停车验收后才可做动力联调 |
-| 天空方块 | [game_1 YOLO](vision/game_1) · `./run.sh vision` · `./run.sh vision-ros` | ONNX CPU 分割、RGB-D 平面初始化和可见面 ICP。输出相机坐标，未自动控制抓取 |
+| 天空方块 | [game_1 YOLO](vision/game_1) · `./run.sh vision` · `./run.sh vision-ros` | ONNX CPU 分割、RGB-D 平面初始化和可见面 ICP。默认输出相机坐标，标定后增加底盘系位姿，未自动控制抓取 |
+
+## D435 车载标定
+
+下载 [A4 横向 ChArUco 板](vision/BR-Charuco-A4.pdf)，按 [测量、标定和精度验证](order.md#calibration) 操作。菜单 29 采集，30 求解，配置通过验收的外参后菜单 27 额外发布 `/br/vision/game1_base`，31 回放，32 统计实物误差。本车标定数据只保存在本地。
 
 ## 运行关系
 

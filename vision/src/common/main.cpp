@@ -104,6 +104,7 @@ static void saveDiagnosticFrame(const Frame &frame, const Options &options) {
             {"fx", frame.K(0,0)}, {"fy", frame.K(1,1)}, {"cx", frame.K(0,2)}, {"cy", frame.K(1,2)},
             {"coefficients", std::vector<double>(frame.distortion.val, frame.distortion.val+5)},
             {"distortion_model", "brown_conrady"}}}};
+    metadata["camera_serial"] = frame.serial;
     if (!frame.color_domain.empty())
         metadata["sensor_times"] = sensorTimes(frame);
     std::ofstream metaFile(folder / "result.json"), poseFile(folder / "poses.json");
@@ -138,6 +139,7 @@ static Frame replay(const fs::path &folder, bool timed) {
     if (f.color.empty() || f.color.size() != depth.size() || depth.channels() != 1 ||
         m.at("depth_aligned_to") != "color")
         throw std::runtime_error("expected aligned RGB-D images of identical size");
+    f.serial = m.value("camera_serial", "");
     calibration(f, m.at("color_intrinsics"));
     double scale = 1;
     if (m.at("depth_unit") == "raw")
@@ -193,6 +195,7 @@ class Camera {
                 throw std::runtime_error("no RGB-D frames after camera restart");
         }
         Frame f;
+        f.serial = serial;
         if (timed) {
             f.received = Clock::now();
             f.host_unix_ms = std::chrono::duration<double, std::milli>(
@@ -957,6 +960,10 @@ static void process(const Frame &f, const Options &opt, const YAML::Node &cfg, D
                    {"seg_ms", ms(segmented - start)},
                    {"pose_ms", ms(finished - segmented)}};
     if (yolo) {
+        result["camera_serial"] = f.serial;
+        result["color_profile"] = {f.color.cols, f.color.rows, f.K(0,0), f.K(1,1),
+                                   f.K(0,2), f.K(1,2), f.distortion[0], f.distortion[1],
+                                   f.distortion[2], f.distortion[3], f.distortion[4]};
         result["sensor_times"] = sensorTimes(f);
         result["process_ms"] = ms(finished - start);
         if (f.received != Clock::time_point{}) {
