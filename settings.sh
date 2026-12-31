@@ -1,3 +1,4 @@
+BR_SERIAL_PORT=""   # 在 settings.local.sh 指定 /dev/serial/by-id/...
 # 公共默认值。个人覆盖写入 settings.local.sh，不随版本上传。
 SITE=school         # school / test / match
 TEAM=red            # red / blue

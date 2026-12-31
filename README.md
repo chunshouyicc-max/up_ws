@@ -1,8 +1,8 @@
 # BR · ROBOCON 2027 上位机
 
-**[order.md — 启动、打点、换场、联调和测试](order.md)** · [选型与单网线通信草案](docs/engineering.md) · [BR 比赛任务状态机](docs/BR比赛任务状态机.md) · [双机战术初稿](docs/ROBOCON2027_双机对抗战术.md)
+**[order.md — 启动、打点、换场、联调和测试](order.md)** · [工程选型与通信](docs/engineering.md) · [BR 比赛任务状态机](docs/BR比赛任务状态机.md) · [双机战术初稿](docs/ROBOCON2027_双机对抗战术.md)
 
-ROS 2 Jazzy。MID-360 → FAST-LIO2 → 已有地图 Localizer 或在线 PGO → field → 同层拓扑规划 → 麦克纳姆轮全向 LOS 与前后夹爪对准预览。下位机固件独立维护。只提供预览和本机通信实验，不直接驱动实体车。
+ROS 2 Jazzy。MID-360 → FAST-LIO2 → 已有地图 Localizer 或在线 PGO → field → 同层拓扑规划 → 麦克纳姆轮全向 LOS 与前后夹爪对准预览。下位机固件独立维护。默认仅预览。实车 USART2 须显式启动并授权，待固件实现和台架验收。
 
 [连续全向控制仿真对比](docs/motion_comparison.md) · `./run.sh compare` 可复跑 140 组配对实验。
 
@@ -19,7 +19,7 @@ ROS 2 Jazzy。MID-360 → FAST-LIO2 → 已有地图 Localizer 或在线 PGO →
 
 | 目录 | 功能 |
 |---|---|
-| [br_bringup](src/br_bringup) | 启动、定位选源、打点菜单、坐标推算和 TCP 自测 |
+| [br_bringup](src/br_bringup) | 启动、定位选源、打点菜单、坐标推算和 [USART2 通信](docs/USART2.md) |
 | [FASTLIO2_ROS2](src/FASTLIO2_ROS2) | LIO、PGO、ICP、HBA、ROS 服务 |
 | [livox_ros_driver2](src/livox_ros_driver2) | MID-360 驱动 |
 | [multi_robot_navigation](src/multi_robot_navigation) | 现场拓扑图和控制预览 |

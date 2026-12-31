@@ -6,10 +6,11 @@ source ./settings.sh
 if [[ -f settings.local.sh ]]; then source ./settings.local.sh; fi
 case "$SITE" in school|test|match) ;; *) echo '无效场地'; exit 2;; esac
 export BR_PAYLOAD="$PAYLOAD" BR_SITE="$SITE" BR_TEAM="$TEAM" BR_START="$START" BR_MAX_ERROR="$MAX_ERROR"
+unset BR_NAV_UART
 action=${1:-}
 if [[ -z "$action" ]];then
     echo "场地 $SITE  队伍 $TEAM  启动区 $START  模式 $MODE  载荷 $PAYLOAD  MID-360 $SENSOR  D435 $CAMERA"
-    echo '1 建图  2 导航预览  3 打点与标定  4 保存地图  5 查看定位  6 选目标或取消  7 仅定位  8 TCP 本机自测  9 麦轮离线联调  10 旁听速度预览  11 控制器前后对比  12 实测边界  13 绕行联调  14 点云耗时  0 退出'
+    echo '1 建图  2 导航预览  3 打点与标定  4 保存地图  5 查看定位  6 选目标或取消  7 仅定位  8 USART2 模拟自测  20 串口零帧  21 串口导航源  22 串口驱动  9 麦轮离线联调  10 旁听速度预览  11 控制器前后对比  12 实测边界  13 绕行联调  14 点云耗时  0 退出'
     read -rp '选择 > ' action
 fi
 case "$action" in
@@ -20,6 +21,16 @@ case "$action" in
   5|status) exec ros2 topic echo /br/position_source --qos-durability transient_local ;;
   6|goal) exec python3 -m br_bringup.menu goal ;;
   7|loc) mode=localization ;;
+  20|serial-check|22|serial-drive)
+    export BR_SERIAL_PORT="${BR_SERIAL_PORT:-}" BR_SERIAL_MODE=check
+    if [[ "$action" == 22 || "$action" == serial-drive ]]; then
+      export BR_SERIAL_MODE=drive
+    fi
+    exec python3 -m br_bringup.uart ;;
+  21|serial-nav)
+    [[ "$SENSOR" == true ]] || { echo '串口导航需现场传感器'; exit 2; }
+    export BR_NAV_UART=1
+    mode="$MODE" ;;
   8|link) exec python3 -m br_bringup.wire ;;
   9|drive-test|10|drive-preview)
     check="${BR_FIRMWARE:-$HOME/br_ws/BR-main}/Test/Mecanum/check.sh"

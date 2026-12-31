@@ -1,9 +1,7 @@
-"""BR proposed wire format. No physical endpoint is enabled by this module."""
+"""BR little-endian velocity command and reference decoder."""
 import binascii
 import math
-import socket
 import struct
-import time
 
 SYNC = b'\xa5\x5a'
 TYPE = 0x21
@@ -60,31 +58,9 @@ class Receiver:
 
 
 def main():
-    rx = Receiver()
-    with socket.socket() as server:
-        server.settimeout(2)
-        server.bind(('127.0.0.1',0))
-        server.listen(1)
-        with socket.create_connection(server.getsockname(),timeout=2) as tx:
-            sock,_ = server.accept()
-            with sock:
-                sock.settimeout(2)
-                packet = frame(1,.25,-.1,.2,enabled=True)
-                tx.sendall(packet[:5])
-                rx.feed(sock.recv(5,socket.MSG_WAITALL),time.monotonic())
-                tx.sendall(packet[5:]+frame(2,.12,enabled=True))
-                rx.feed(sock.recv(2*SIZE-5,socket.MSG_WAITALL),time.monotonic())
-                if rx.current(time.monotonic()) != (120,0,0):
-                    raise RuntimeError('TCP decoding failed')
-                time.sleep(.17)
-                if rx.current(time.monotonic()) != (0,0,0):
-                    raise RuntimeError('Watchdog failed')
-                tx.shutdown(socket.SHUT_WR)
-                rx.feed(sock.recv(1),time.monotonic())
-                if rx.seq is not None:
-                    raise RuntimeError('Connection state not cleared')
-    print('PASS 127.0.0.1 TCP 分帧、最新序号、150 ms 看门狗及断线复位')
+    from .uart_test import self_test
+    self_test()
 
 
-if __name__=='__main__':
+if __name__ == '__main__':
     main()

@@ -124,7 +124,7 @@ def start(ctx):
                 parameters=[{'omni':True,'dense_cloud':True,'global_frame':'field','tf_timeout':0.35,
                              'cloud_guard':a['guard']=='true','payload':a['payload'],
                              'base_from_imu':np.linalg.inv(i_b).flatten().tolist()}],
-                remappings=[('/cmd_vel','/br/preview/cmd_vel')]))
+                remappings=[('/cmd_vel',('/br/serial/cmd_vel' if os.getenv('BR_NAV_UART') == '1' else '/br/preview/cmd_vel'))]))
     return nodes
 
 
