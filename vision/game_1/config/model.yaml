@@ -1,0 +1,20 @@
+default: yolo
+confidence_threshold: 0.4
+nms_iou_threshold: 0.5
+max_instances: 4
+models:
+  yolo:
+    weights: models/yolo11n_seg_train2_last.onnx
+    provider: CPUExecutionProvider
+    family: yolo11_seg
+    size: 640
+providers:
+- CPUExecutionProvider
+weights: models/yolo11n_seg_train2_last.onnx
+output:
+  contract_status: verified
+  family: yolo11_seg
+temporal:
+  continue_confidence: 0.28
+  min_mask_iou: 0.45
+  max_age_s: 0.25

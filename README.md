@@ -1,12 +1,29 @@
 # BR · ROBOCON 2027 上位机
 
-**[order.md — 启动、打点、换场、联调和测试](order.md)** · [工程选型与通信](docs/engineering.md) · [BR 比赛任务状态机](docs/BR比赛任务状态机.md) · [双机战术初稿](docs/ROBOCON2027_双机对抗战术.md)
+本工程使用 Ubuntu 24.04 和 ROS 2 Jazzy。BR 从固定启动位出发，通过 MID-360 建图、定位、在 field 下规划同层路线，并计算麦轮三轴速度。默认只预览。D435 天空方块识别可独立显示或发布 ROS 2 观测。比赛决策、机构动作和行走尚未完成实车闭环验收。
 
-ROS 2 Jazzy。MID-360 → FAST-LIO2 → 已有地图 Localizer 或在线 PGO → field → 同层拓扑规划 → 麦克纳姆轮全向 LOS 与前后夹爪对准预览。下位机固件独立维护。默认仅预览。实车 USART2 须显式启动并授权，待固件实现和台架验收。
+**[现场操作与全部菜单](order.md) · [测试索引](tests/README.md) · [USART2 固件接口](docs/USART2.md) · [工程选型和回环约束](docs/engineering.md)**
 
-[连续全向控制仿真对比](docs/motion_comparison.md) · `./run.sh compare` 可复跑 140 组配对实验。
+## 从这里开始
 
-[导航点云与同层绕行](docs/local_navigation.md) · `./run.sh area` 配置实测支撑区域，`./run.sh bypass-test` 复跑 ROS 2 绕行和备用路线。
+已装好依赖的机器进入仓库根目录执行。新机器先按 [构建环境](order.md#build) 准备，视觉依赖见 [D435 操作](order.md#vision)。导航和视觉可分别构建。
+
+```bash
+./build.sh
+./verify.sh --all
+./run.sh
+```
+
+| 任务 | 入口 | 验证边界 |
+|---|---|---|
+| 建图打点、换场 | [建图](order.md#mapping) → [关键帧打点](order.md#record) → [field 标定](order.md#align) | 保存时按同一份优化位姿生成点云和打点。需独立实测检查点 |
+| 定位和导航 | [路线配置](order.md#graph) → [导航](order.md#nav) | 默认 lio.yaml。实验配置、短扫描初始化和回环保护见工程说明。单包首尾间距不代表实车落点 |
+| 全向 LOS 与绕行 | [控制对照](docs/motion_comparison.md) · [导航点云](docs/local_navigation.md) | 同层通行、方向避障、前后爪操作位。跨层和防跌落需另验 |
+| 暂停和搬运重试 | [无动力演练](docs/retry.md) · `./run.sh retry-test` | 旧目标失效，新会话验证定位。宽范围重定位只用于有图演练 |
+| BR 自主判断 | [任务状态机](docs/BR比赛任务状态机.md) · [双机战术](docs/ROBOCON2027_双机对抗战术.md) · [整场策略](docs/BR整场对抗策略.md) | [12 个脚本场景](docs/BR对抗仿真结果.md) 与 [决策仿真](docs/BR自主决策仿真.md)，不驱动机构 |
+| 180 秒动态对抗 | [配对实验](docs/duel/README.md) · [复盘文件](docs/duel/replay.html) | 下载 HTML 到本地打开。统计只解释仿真模型内表现 |
+| 下位机 | [USART2](docs/USART2.md) · `./run.sh link` | 普通预览与串口隔离。固件组完成接管和停车验收后才可做动力联调 |
+| 天空方块 | [game_1 YOLO](vision/game_1) · `./run.sh vision` · `./run.sh vision-ros` | ONNX CPU 分割、RGB-D 平面初始化和可见面 ICP。输出相机坐标，未自动控制抓取 |
 
 ## 运行关系
 
@@ -23,6 +40,7 @@ ROS 2 Jazzy。MID-360 → FAST-LIO2 → 已有地图 Localizer 或在线 PGO →
 | [FASTLIO2_ROS2](src/FASTLIO2_ROS2) | LIO、PGO、ICP、HBA、ROS 服务 |
 | [livox_ros_driver2](src/livox_ros_driver2) | MID-360 驱动 |
 | [multi_robot_navigation](src/multi_robot_navigation) | 现场拓扑图和控制预览 |
+| [vision](vision) | game_1、YOLO 权重、D435 观测输出及同帧对比 |
 | [field](field) | 理论参考点、启动位姿、拓扑、安装参数 |
 | [tests](tests) | 合成数据验证，不能替代实机验收 |
 

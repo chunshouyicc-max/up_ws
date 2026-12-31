@@ -1,0 +1,15 @@
+log/duel/main 4000 games, paired and score checks passed
+adaptive losses 509 Counter({'stone_decisive': 281, 'tops': 92, 'lower': 73, 'tr': 63})
+stone timing Counter({'later_qualification': 357, 'not_ready_at_first': 93, 'handoff_or_delivery': 46, '': 13})
+forced retries in losses 230
+long holds in losses 89
+log/duel/stress-final 1200 games, paired and score checks passed
+adaptive losses 171 Counter({'stone_decisive': 85, 'tops': 46, 'lower': 33, 'tr': 7})
+stone timing Counter({'later_qualification': 122, 'not_ready_at_first': 26, 'handoff_or_delivery': 17, '': 6})
+forced retries in losses 129
+long holds in losses 16
+log/duel/dev-final 800 games, paired and score checks passed
+adaptive losses 107 Counter({'stone_decisive': 52, 'tops': 23, 'lower': 22, 'tr': 10})
+stone timing Counter({'later_qualification': 76, 'not_ready_at_first': 20, 'handoff_or_delivery': 9, '': 2})
+forced retries in losses 60
+long holds in losses 16

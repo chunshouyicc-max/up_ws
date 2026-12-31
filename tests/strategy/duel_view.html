@@ -1,0 +1,70 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BR 双车对抗复盘</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:24px 16px 48px;max-width:1080px;background:#101b29;color:#eef2f7;font:15px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+h1{font-size:25px;margin:0}h2{font-size:18px;margin:0 0 8px}small,p{color:#acbcd1}p{margin:5px 0 14px}
+nav,header,section{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header{justify-content:space-between}
+select,button{font:inherit;background:#20334a;color:inherit;border:1px solid #44617c;padding:8px;border-radius:7px;max-width:100%}button{cursor:pointer}button:hover{background:#33516e}
+input{width:100%;accent-color:#56d7c6}main{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:16px 0}
+article{border:1px solid #344861;background:#19293d;padding:16px;border-radius:12px}strong{font-size:24px}b{color:#5de1ca}em{color:#ffb575;font-style:normal}svg{display:block;width:100%}
+.board{display:grid;grid-template-columns:repeat(3,1fr);gap:5px;margin:10px 0}
+.cell{padding:6px;text-align:center;background:#0e1e30;border-radius:5px;font-size:13px}
+.actor{margin-top:8px;min-height:48px}.event{font-size:13px;margin:7px 0;overflow-wrap:anywhere}
+hr{border:0;border-top:1px solid #344861;margin:12px 0}
+@media(max-width:725px){main{grid-template-columns:1fr}body{padding:12px}article{padding:12px}}
+</style>
+<header><h1>BR 双车对抗复盘</h1><select id="pick" aria-label="选择对手与配对局"></select></header>
+<p>同一对手、种子和阵营下的两版决策。<b>我方</b> 与 <em>对手</em> 的颜色用于区分角色。示例按胜负变化分类选取，不代表总体胜率。</p>
+<nav><button id="prev">上一事件</button><button id="next">下一事件</button><button id="end">终场</button><span id="clock"></span></nav>
+<input type="range" id="time" min="0" max="180" value="90" aria-label="比赛秒数">
+<main><article id="base"></article><article id="adaptive"></article></main>
+<small>塔位按归属排列，非实际坐标。每格先下层后顶色。抬顶期间暂不计顶分。曲线按 0～180 秒显示整局，竖线对应所选时刻。比分为仿真估计，场地事件按秒显示。</small>
+<script>
+const data=/*DATA*/[];
+const $=id=>document.getElementById(id);
+const act={ENTER:'登 L1',GET_PAIR:'取双大地',GET_TOP:'取单顶',PLACE:'放双大地',CAP:'封顶',LIFT:'抬顶',RETURN:'翻回原塔',RECEIVE:'接石',DELIVER:'送石',QUALIFIED:'取得资格',YIELD:'让行',PLACED:'回到 L1',RESTART:'重启',FORCED:'强制重试',CLEANUP:'申请清石',END:'终场',WAIT:'等待',TR:'TR 供料',DONE:'完成',pair:'双大地',top:'单顶',empty:'空爪',stone:'五色石',lifted:'原塔顶',CENTER:'中央',TRANSFER:'交接区',RETRY:'回区中',RESTARTING:'重启中'};
+const name=k=>act[k]||k;
+const latest=(g,t)=>g.timeline.filter(x=>x[0]<=t).at(-1);
+function render(){
+ const sample=data[+$('pick').value],me=sample.side,t=+$('time').value;
+ const side=i=>i<0?'空':i===me?'<b>我</b>':'<em>敌</em>';
+ $('clock').textContent='第 '+t+' 秒　剩余 '+(180-t)+' 秒';
+ const games=[sample.base,sample.adaptive];
+ const max=Math.max(100,...games.flatMap(g=>g.timeline.flatMap(x=>x[1])));
+ games.forEach((g,index)=>{
+  const [_,score,towers,bots,stone]=latest(g,t);
+  let s='<h2>'+['原策略','优化策略'][index]+'　<small>终局分差 '+(g.margin>0?'+':'')+g.margin+'</small></h2>';
+  s+='<strong><b>'+score[me]+'</b>　<em>'+score[1-me]+'</em></strong>　中央首石 '+side(stone);
+  s+='<svg viewBox="0 0 400 93" aria-label="双方得分随时间变化">';
+  for(const i of [me,1-me]){
+   const p=g.timeline.map(v=>[v[0]*2.2,87-80*v[1][i]/max]);
+   s+='<path d="M0 87 '+p.map(([x,y])=>'H'+x+'V'+y).join(' ')+'" stroke="'+(i===me?'#5de1ca':'#ffb575')+'" fill="none" stroke-width="2"/>';
+  }
+  s+='<path d="M'+2.2*t+' 0 v91" stroke="#aabacc" stroke-dasharray="4 3"/></svg>';
+  for(const i of [me,1-me]){
+   const [task,target,cargo,q,phase]=bots[i];
+   s+='<div class="actor">'+side(i)+'　'+name(task)+' '+name(target)+'　'+name(cargo)+'<br><small>'+(q?'已有资格':'资格未确认')+' · '+phase+'</small></div>';
+  }
+  s+='<div class="board">';
+  for(const [id,label] of [[me+':A','我 A'],['N','北公'],[(1-me)+':A','敌 A'],[me+':A2','我 A2'],['S','南公'],[(1-me)+':A2','敌 A2'],['NW','L2 西北'],['NE','L2 东北'],['SW','L2 西南'],['SE','L2 东南']]){
+   const [lower,top,held]=towers[id];
+   s+='<div class="cell">'+label+'<br>'+side(lower)+' / '+(held?'翻转中':side(top))+'</div>';
+  }
+  s+='</div><hr><small>最近五个事件</small>';
+  for(const [sec,i,k,detail] of g.events.filter(e=>e[0]<=t).slice(-5).reverse()){
+   s+='<div class="event">'+Math.ceil(sec)+'s '+side(i)+' '+name(k)+' '+detail.split(' ').map(name).join(' ')+'</div>';
+  }
+  $(index?'adaptive':'base').innerHTML=s;
+ });
+}
+data.forEach((d,i)=>$('pick').add(new Option(d.label,i)));
+$('pick').onchange=$('time').oninput=render;
+function jump(next){
+ const d=data[+$('pick').value],t=+$('time').value;
+ const times=[...d.base.events,...d.adaptive.events].map(e=>Math.ceil(e[0]));
+ $('time').value=next?Math.min(180,...times.filter(x=>x>t)):Math.max(0,...times.filter(x=>x<t));render();
+}
+$('prev').onclick=()=>jump(false);$('next').onclick=()=>jump(true);$('end').onclick=()=>{$('time').value=180;render()};
+render();
+</script></html>

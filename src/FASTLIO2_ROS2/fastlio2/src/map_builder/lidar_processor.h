@@ -5,6 +5,14 @@
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/common/transforms.h>
 
+// The last lidar-only linearization, before the IMU prior is added.
+struct ScanQuality
+{
+    size_t points = 0, inliers = 0;
+    double rms = 0, correction = 0, rotation = 0;
+    Eigen::Matrix<double, 6, 6> information = Eigen::Matrix<double, 6, 6>::Zero();
+};
+
 struct LocalMap
 {
     bool initialed = false;
@@ -17,13 +25,14 @@ class LidarProcessor
 public:
     LidarProcessor(Config &config, std::shared_ptr<IESKF> kf);
 
+    const ScanQuality &quality() const { return m_quality; }
     void trimCloudMap();
 
     void incrCloudMap();
 
     void initCloudMap(PointVec &point_vec);
 
-    void process(SyncPackage &package);
+    bool process(SyncPackage &package);
 
     void updateLossFunc(State &state, SharedState &share_data);
 
@@ -32,6 +41,7 @@ public:
     V3D t_wl() { return m_kf->x().t_wi + m_kf->x().r_wi * m_kf->x().t_il; }
 
 private:
+    ScanQuality m_quality;
     Config m_config;
     LocalMap m_local_map;
     std::shared_ptr<IESKF> m_kf;

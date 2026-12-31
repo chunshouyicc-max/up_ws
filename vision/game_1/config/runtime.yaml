@@ -1,0 +1,23 @@
+# 初始资源预算，不是速度承诺。可根据实际小电脑修改。
+threads:
+  onnx_intra_op: 2
+  onnx_inter_op: 1
+  opencv: 1
+  blas_openmp: 1
+camera:
+  fps: 30
+pose:
+  requested_hz: 5
+  max_instances: 4
+  max_points_per_instance: 15000
+  max_result_age_s: 0.5
+queues:
+  frame_capacity: 1
+  visualization_capacity: 1
+memory:
+  warning_rss_mib: 4096
+  # 软预算：未来运行时监控并丢弃积压；不是操作系统硬内存上限。
+  hard_limit_enabled: false
+visualization:
+  enabled: true
+  open3d_enabled: false

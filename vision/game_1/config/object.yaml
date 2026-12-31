@@ -1,0 +1,10 @@
+side_length_m: 0.2
+color:
+  boundary_axis: z
+  boundary_offset_m: 0.0
+  red_half: positive
+  blue_half: negative
+symmetry:
+  geometry: cube_24
+  with_color: c4_about_positive_z
+  require_unique_semantic_xy: false

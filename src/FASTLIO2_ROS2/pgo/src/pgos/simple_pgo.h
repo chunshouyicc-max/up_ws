@@ -34,6 +34,10 @@ struct Config
 {
     double key_pose_delta_deg = 10;
     double key_pose_delta_trans = 1.0;
+    double loop_max_correction_m = 0.10;
+    double loop_max_correction_deg = 2.0;
+    double loop_min_overlap = 0.50;
+    double loop_z_sigma_deg = 0.0;
     double loop_search_radius = 1.0;
     double loop_time_tresh = 60.0;
     double loop_score_tresh = 0.15;
@@ -65,6 +69,9 @@ public:
     V3D offsetT() { return m_t_offset; }
 
 private:
+    bool withinLimits(double displacement, double angle) const;
+    bool tryLoopUpdate(gtsam::Values &estimate);
+
     Config m_config;
     std::vector<KeyPoseWithCloud> m_key_poses;
     std::vector<std::pair<size_t, size_t>> m_history_pairs;

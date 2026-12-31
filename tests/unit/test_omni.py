@@ -8,7 +8,7 @@ from br_bringup.survey import operation_node, operation_table
 from multi_robot_navigation.core.config_loader import load_yaml_config
 from multi_robot_navigation.core.omni import OmniLOS, rotate, wrap
 
-TOOLS = yaml.safe_load((Path(__file__).resolve().parents[1]/'field/robot.yaml').read_text())['tools']
+TOOLS = yaml.safe_load((Path(__file__).resolve().parents[2]/'field/robot.yaml').read_text())['tools']
 CFG = load_yaml_config()['LosController']
 DT = .05
 
@@ -97,7 +97,7 @@ def test_menu_recalibration(tmp_path, monkeypatch):
     field = tmp_path/'field'
     field.mkdir()
     for name in ('catalog.yaml', 'robot.yaml'):
-        shutil.copy(Path(__file__).resolve().parents[1]/'field'/name, field)
+        shutil.copy(Path(__file__).resolve().parents[2]/'field'/name, field)
     (field/'start_poses.yaml').write_text('{}')
     path = field/'topology_map.json'
     path.write_text('{"nodes": {}, "edges": []}')

@@ -17,7 +17,7 @@ from multi_robot_navigation.scripts.perception import make_cloud
 
 
 def benchmark(camera):
-    path = Path(__file__).resolve().parents[1]/'field/arena_v4.yaml'
+    path = Path(__file__).resolve().parents[2]/'field/arena_v4.yaml'
     arena = Arena(dict(team='red',footprint=[.35]*4,model=yaml.safe_load(path.read_text()),
                        levels={'ground':{'bounds':[-5.5,-5.5,5.5,5.5]}}))
     start, end = (-4.75,-4.66,0.,0.), (-2.5,-4.66,0.,0.)

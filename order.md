@@ -1,14 +1,14 @@
 # BR 上位机实车测试手册
 
-[USART2 通信协议](docs/USART2.md) · 串口接入见附录 A.2。普通导航与串口输出相互隔离。
+[视觉部署](#vision) · [回归检查](#build) · [串口协议](docs/USART2.md) · [暂停与重试](docs/retry.md) · [对抗复盘](docs/duel/README.md)
 
-**当前验收范围是车载采集、定位、规划和速度预览。** 控制器只向 `/br/preview/cmd_vel` 发速度，尚未接通 STM32 行走控制。现场由遥控手操车，观察上位机是否按实际位姿切段、停车并报告到点。不要把预览话题直接接到电机。D435 默认不参与导航，外参实测后可融合深度点云。未提供经实车验收的防跌落保护。
+**默认仅预览。** 菜单 2 发布到 `/br/preview/cmd_vel`，现场首测由遥控手操车。菜单 21 和 22 是独立的串口路径，固件和急停未验收前不要启用行走。重试与对抗演练不接电机。视觉仅输出相机观测。未提供经实车验收的防跌落保护。
 
 第一次建议在校内红方地面走一圈。用启动格 `red_ground1` 作 A 点，再选三个安全停车点 B、C、D。建图走 **A → B → C → D → A**，导航首测走 **A → B → C**。选点时不要跨坡道、台阶或平台边缘。本文用 `school` 举例，切换场地时，手工命令里的 `maps/school` 也要改。
 
 | 现在要做的事 | 从这里开始 |
 |---|---|
-| 新电脑首次运行 | [构建与离线检查](#setup) |
+| 新电脑首次运行 | [构建与离线检查](#build) |
 | 第一次车载建图到导航 | [现场准备](#prepare) → [建图](#mapping) → [打点和保存](#record) → [标定](#align) → [连边](#graph) → [导航](#nav) |
 | 地图、启动位姿和路线均已准备好 | [启动定位与导航](#nav) |
 | 无图、换场地、搬车重试 | [换场与重试](#retry) |
@@ -35,6 +35,20 @@
 | 12 | `./run.sh area` | 生成或检查本场地、本队色的边界文件 |
 | 13 | `./run.sh bypass-test` | 合成点云闭环绕障、横穿、备用路线和取消测试 |
 | 14 | `./run.sh cloud-bench` | 本机点云与局部地图分阶段耗时测试 |
+| 15 | `./run.sh retry` | [暂停与搬运演练](docs/retry.md)，先核对地图和回区条件 |
+| 16 | `./run.sh retry-test` | 合成 MID-360 测试 auto、odom、slam、wide 四种会话 |
+| 17 | `./run.sh preflight` | 只读检查，按报告处理缺失项 |
+| 18 | `./run.sh match-test` | M01～M12 决策演练，单场可追加 M10 |
+| 19 | `./run.sh duel` | 离线双车对抗，复盘输出到 log/duel/ |
+| 20 | `./run.sh serial-check` | 仅失能帧，需连接固件，详见附录 A.2 |
+| 21 | `./run.sh serial-nav` | 发布串口专用速度，不自动打开串口 |
+| 22 | `./run.sh serial-drive` | 实车串口桥，需授权，先看附录 A.2 |
+| 23 | `./run.sh vision-model` | 校验随仓库提供的 YOLO 权重 |
+| 24 | `./run.sh vision-build` | 构建 C++ 视觉程序与原生测试 |
+| 25 | `./run.sh vision-test` | 无硬件位姿、推理及 ROS 2 通信检查 |
+| 26 | `./run.sh vision` | 独占 D435，现场画面及位姿显示 |
+| 27 | `./run.sh vision-ros` | 独占 D435，无窗口发布 JSON |
+| 28 | `./run.sh vision-replay` | 输入已保存的单帧 RGB-D 目录，输出 JSON |
 
 下文的终端 A 运行主进程，终端 B 操作菜单，终端 C 检查数据，终端 D 监听到点反馈。路线中的点名用代码字体标出。需要同时观察多个话题时再开终端。运行原生 ROS 命令的终端先执行 `source env.sh`。持续输出的命令用 Ctrl+C 结束后再执行下一条，别误关 A。
 
@@ -476,7 +490,50 @@ ros2 topic hz /fastlio2/body_cloud
 
 导航终端 A 每次锁停先发零速度，再打印一次 `[锁停]`，包含路径段标识、模式和最近有效 field 位姿。逐段 TF 年龄为再次查询时的快照。确认清障、位姿和时间戳正常后重新发目标。若状态为 blocked，按第 7 步重新初始化。详细限制见[工程说明](docs/engineering.md)。
 
-<a id="setup"></a>
+<a id="vision"></a>
+## 9. 天空方块视觉 · game_1 YOLO
+
+采用 yolorf_ws 的 C++ game_1 路径，保留最新完整 RGB-D 帧采集、YOLO11 实例分割、点云平面与立方体表面配准、跟踪和静止检查。仅支持 YOLO 模式。独立 CMake 工程用 COLCON_IGNORE 隔离，导航构建不依赖 ONNX Runtime。
+
+### 9.1 环境和无相机验收
+
+需 CMake 3.18+、C++17、OpenCV 4（含 DNN 和 highgui）、librealsense2 开发文件、yaml-cpp、nlohmann-json、ONNX Runtime CPU C++ SDK 以及 Python OpenCV、NumPy、SciPy、rclpy 和 std_msgs。本机 SDK 位于 `~/.cache/yolorf/onnxruntime-1.23.2`。其他机器请在首次配置前执行 `export ONNXRUNTIME_ROOT=/实际路径/onnxruntime`，目录下需有 include 和 lib。更换 SDK 时按需清理 build/vision 的 CMake 缓存再配置。Python 的 onnxruntime 包不能替代 C++ 头文件。
+
+```bash
+cd ~/up_ws
+./run.sh vision-model
+./run.sh vision-build
+./run.sh vision-test
+```
+
+- 第 23 项检查 [yolo11n_seg_train2_last.onnx](vision/game_1/models/yolo11n_seg_train2_last.onnx)，预期 SHA256 为 `900adc83782c71a6659d27534d26bd35bad70741ae2620538cc29defb4a48fe8`。缺失时可执行 `./run.sh vision-import /路径/同版.onnx`，脚本不会覆盖已有文件。部署无需原始 yolorf_ws。
+- 第 24 项生成 build/vision/game_1_pose。第 25 项应通过三项 CTest、ONNX 空深度拒绝和 ROS 消息回读。合成几何测试使用已知掩码。另执行 `./run.sh vision-test 录制目录` 可验证正样本实际 YOLO 检测和三维位置，需要目标清晰、深度可用。
+- 有原版和录制数据时可运行 `source env.sh && python3 vision/compare.py ~/yolorf_ws/game_1`。按目录名排序均匀抽取最多 24 帧，逐帧比较实例数和全部位姿字段，保留无解帧。这个对照不验证连续跟踪、帧率或绝对精度。
+
+### 9.2 D435 实时显示与回放
+
+1. 先关掉 RealSense Viewer、其他相机程序和占用设备的 ROS 节点。settings.local.sh 保持 `CAMERA=false`。这里由 game_1 直接打开设备，不能与第 6.5 节的 ROS 深度流同时使用同一台 D435。
+2. 在有桌面的终端运行 `./run.sh vision`。彩色和深度均为 640×480，目标 30 Hz，实际处理速度依赖 CPU。放入红蓝天空方块，检查画面、轮廓、中心和坐标轴。按 1、2 切换显示，S 保存，Q 或 Esc 退出。保存目录 vision/game_1/outputs/diagnostic_* 已忽略。
+3. 退出实时程序，运行 `./run.sh vision-replay`，按提示输入保存的目录。也可在命令后直接写路径。目录需含 rgb.png、result.json 和匹配的对齐深度。默认重新运行 YOLO，不使用保存的掩码。空 poses 表示当前帧无可用几何解，不能沿用旧目标。
+
+### 9.3 ROS 2 观测接口
+
+终端 A 运行 `./run.sh vision-ros`。终端 B 执行以下命令。终端 A 用 Ctrl+C 停止。
+
+```bash
+cd ~/up_ws
+source env.sh
+ros2 topic hz /br/vision/game1
+ros2 topic echo /br/vision/game1 --once
+```
+
+第一条观察频率后按 Ctrl+C，再看单条。消息为 std_msgs/String，内容是每帧 JSON，队列深度 1。frame_id 为帧编号，frame 为 color_optical。sensor_times 保留原时钟域，host_rx_unix_ms 为主机接收时刻，不能直接充当曝光时刻或 field 的 TF 查询时刻。
+
+- instances 为分割数量。poses 中 translation_vector_m 按光学系右、下、前排列，单位米。center_y_up_m 仅用于显示。检查 mask_source、segmentation_reused、depth_rmse_m 和 orientation_valid。只有方向有效才读取 transform_matrix。
+- [方块模型](vision/game_1/config/object.yaml) 边长 0.20 m，红色半区沿物体 +Z。绕该轴存在 90° 等价姿态，连续跟踪不保证唯一朝向。使用实际方块核验尺寸、颜色和深度比例。
+- 节点只发布观测，不发 TF、底盘或夹爪命令。自动对准前还需实测彩色光学系到 base_link 的外参、统一时钟、选择目标并验收丢帧停靠。不能把深度光学系外参直接套到彩色系。
+
+<a id="build"></a>
 ## 附录 A　构建与离线检查
 
 本机已有构建时可直接从第 1 步开始。新电脑需先准备 Ubuntu 24.04、ROS 2 Jazzy、colcon、Livox SDK2、PCL、Eigen、yaml-cpp、Boost、TBB、ROS 消息与驱动依赖、Python NumPy、SciPy、PyYAML、NetworkX、pytest。D435 另需 realsense2_camera，查看点云需 PCL 工具。准备脚本依赖 Git 和已配置 Jazzy 的 APT，将 Sophus、GTSAM 放进 .deps。地图、日志、个人设置、构建产物不随 Git 上传。
@@ -488,7 +545,9 @@ cd ~/up_ws
 ./verify.sh
 ```
 
-构建汇总应显示 8 个包完成且无失败。离线验证使用本机 ROS 域 162～171、174～176、191，确保空闲。检查 pytest 全部通过（含全向闭环仿真、前后操作位、菜单更新和同点切换）、USART2 虚拟串口自测、A→B→C 连续通行与日志、模拟建图、回环打点、局部绕行、移动障碍、6 种定位场景和实测边界启动场景均打印 PASS。断流测试主动触发锁停日志，需结合最终测试结果判断。测试不启动实际传感器或底盘。
+带视觉依赖时运行 `./verify.sh --all`，在导航和串口回归后额外构建视觉、校验权重、执行原生及 ROS 视觉自测。单独运行 `./verify.sh` 不构建视觉。测试用域含 172、173、177 和 192，完整测试结束需看到 wide 重试 PASS 以及视觉 ROS 回读 PASS。
+
+构建汇总应显示 8 个包完成且无失败。离线验证使用本机 ROS 域 162～177、191，确保空闲。检查 pytest 全部通过（含全向闭环仿真、前后操作位、菜单更新和同点切换）、USART2 虚拟串口自测、A→B→C 连续通行与日志、模拟建图、回环打点、局部绕行、移动障碍、6 种定位场景和实测边界启动场景均打印 PASS。断流测试主动触发锁停日志，需结合最终测试结果判断。测试不启动实际传感器或底盘。
 
 ### A.1 麦轮联调，无需连接硬件
 

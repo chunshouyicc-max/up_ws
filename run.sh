@@ -10,7 +10,8 @@ unset BR_NAV_UART
 action=${1:-}
 if [[ -z "$action" ]];then
     echo "场地 $SITE  队伍 $TEAM  启动区 $START  模式 $MODE  载荷 $PAYLOAD  MID-360 $SENSOR  D435 $CAMERA"
-    echo '1 建图  2 导航预览  3 打点与标定  4 保存地图  5 查看定位  6 选目标或取消  7 仅定位  8 USART2 模拟自测  20 串口零帧  21 串口导航源  22 串口驱动  9 麦轮离线联调  10 旁听速度预览  11 控制器前后对比  12 实测边界  13 绕行联调  14 点云耗时  0 退出'
+    echo '1 建图  2 导航预览  3 打点与标定  4 保存地图  5 查看定位  6 选目标或取消  7 仅定位  8 USART2 模拟自测  9 麦轮离线联调  10 旁听速度预览  11 控制器前后对比  12 实测边界  13 绕行联调  14 点云耗时  15 重试演练  16 重试自测  17 上场前检查  18 对抗决策仿真  19 双车动态对抗'
+    echo '20 串口零帧  21 串口导航源  22 串口驱动  23 校验权重  24 编译视觉  25 视觉自测  26 YOLO 显示  27 YOLO ROS  28 RGB-D 回放  0 退出'
     read -rp '选择 > ' action
 fi
 case "$action" in
@@ -37,14 +38,46 @@ case "$action" in
     if [[ ! -x "$check" ]]; then echo "未找到本机下位机联调入口 $check，请检查 BR_FIRMWARE"; exit 2; fi
     if [[ "$action" == 9 || "$action" == drive-test ]]; then exec "$check"; fi
     exec "$check" observe ;;
-  11|compare) exec python3 tests/compare_motion.py ;;
+  11|compare) exec python3 tests/benchmarks/compare_motion.py ;;
   12|area) exec python3 -m br_bringup.areas ;;
   13|bypass-test)
     export OPENBLAS_NUM_THREADS=1 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
-    ROS_DOMAIN_ID=174 python3 tests/ros_bypass.py
+    ROS_DOMAIN_ID=174 python3 tests/integration/ros_bypass.py
     export ROS_DOMAIN_ID=176
-    exec python3 tests/ros_obstruction.py ;;
-  14|cloud-bench) export OPENBLAS_NUM_THREADS=1; exec python3 tests/bench_cloud.py ;;
+    exec python3 tests/integration/ros_obstruction.py ;;
+  14|cloud-bench) export OPENBLAS_NUM_THREADS=1; exec python3 tests/benchmarks/bench_cloud.py ;;
+  15|retry)
+    if [[ $# -gt 0 ]]; then shift; fi
+    export OPENBLAS_NUM_THREADS=1 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+    exec python3 -m br_bringup.retry --mode "$MODE" --team "$TEAM" --start "$START" \
+        --site "$SITE" --payload "$PAYLOAD" --timeout "$ICP_TIMEOUT" --max-error "$MAX_ERROR" "$@" ;;
+  16|retry-test) export OPENBLAS_NUM_THREADS=1 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST ROS_DOMAIN_ID=177
+    exec python3 tests/integration/ros_retry.py ;;
+  17|preflight) exec python3 -m br_bringup.readiness ;;
+  18|match-test)
+    if [[ $# -gt 0 ]]; then shift; fi
+    exec python3 tests/strategy/simulate.py "$@" ;;
+  19|duel)
+    if [[ $# -gt 0 ]]; then shift; fi
+    out="log/duel/run-$(date +%Y%m%d-%H%M%S)-$$"
+    python3 tests/strategy/tournament.py --out "$out" "$@"
+    # An explicit --out is handled by the CLI; the default directory is unique.
+    if [[ -d "$out" ]]; then python3 tests/strategy/duel_report.py "$out"; echo "对局结果 $UP_WS/$out"; fi
+    exit 0 ;;
+  duel-view)
+    if [[ $# -gt 0 ]]; then shift; fi
+    exec python3 tests/strategy/duel_report.py "$@" ;;
+  23|vision-model|vision-import) exec bash vision/vision.sh import "${2:-}" ;;
+  24|vision-build) exec bash vision/vision.sh build ;;
+  25|vision-test) exec bash vision/vision.sh test "${2:-}" ;;
+  26|vision|27|vision-ros)
+    [[ "$CAMERA" == false ]] || { echo '先停用导航相机并设 CAMERA=false'; exit 2; }
+    if [[ "$action" == 26 || "$action" == vision ]]; then exec bash vision/vision.sh view; fi
+    exec bash vision/vision.sh ros ;;
+  28|vision-replay)
+    input="${2:-}"
+    if [[ -z "$input" ]]; then read -rp 'RGB-D 目录 > ' input; fi
+    exec bash vision/vision.sh replay "$input" ;;
   0) exit 0 ;;
   *) echo '请运行 ./run.sh 查看菜单';exit 2 ;;
 esac

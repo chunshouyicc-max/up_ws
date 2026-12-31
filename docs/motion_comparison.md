@@ -10,16 +10,16 @@
 cd ~/up_ws
 ./run.sh compare
 # 需要重画曲线时，使用装有 matplotlib 的 Python
-python3 tests/compare_motion.py --plot log/motion_comparison.png
+python3 tests/benchmarks/compare_motion.py --plot log/motion_comparison.png
 ```
 
-[对照脚本](../tests/compare_motion.py) 以 Git 读取固定基线 [3915f84](https://github.com/chunshouyicc-max/up_ws/commit/3915f848456133e752f5ef1ddc506034fc9197c7) 的控制器与配置，不切换分支。需要包含该提交的仓库历史。本版 [280 条原始结果](motion_comparison.csv) 可直接下载。复跑的结果逐例保存在 `log/motion-comparison.csv`，再次运行会更新该文件。图为本版运行结果。每侧 140 例，共 280 次，超时计入失败，不剔除。每段最多模拟 60 s，两版均 0 例超时。
+[对照脚本](../tests/benchmarks/compare_motion.py) 以 Git 读取固定基线 [3915f84](https://github.com/chunshouyicc-max/up_ws/commit/3915f848456133e752f5ef1ddc506034fc9197c7) 的控制器与配置，不切换分支。需要包含该提交的仓库历史。本版 [280 条原始结果](motion_comparison.csv) 可直接下载。复跑的结果逐例保存在 `log/motion-comparison.csv`，再次运行会更新该文件。图为本版运行结果。每侧 140 例，共 280 次，超时计入失败，不剔除。每段最多模拟 60 s，两版均 0 例超时。
 
 - 固定周期 50 ms，空载，平移速度上限 1.2 m/s、加速度上限 0.2 m/s²，角速度上限 0.7 rad/s、角加速度上限 1 rad/s²。终点 15 mm、1°、连续 5 帧。坐标单位米，姿态角弧度。
 - 两版用同一离散平面运动模型。车体系指令经过延迟队列，横移乘给定响应系数，再按执行时航向积分。新版速度估计从同一带噪位姿每两拍取一次，未用仿真真值反馈。基线每条边停车，连续组将内部点作为途经点。每段结束按真实控制器输出零速度，未计 ROS 调度开销。
 - 直线分 1、2、3、6 条边各 1 例。直角路线为 (0,0) → (2,0) → (2,2)，车头保持朝 +X，新版显式允许通过拐角。直行同步转身为沿 +X 移动 3 m、车头转 90°，横移响应 70%～100% 每隔 5% 取一档，执行延迟 0～200 ms 每隔 50 ms 取一档，共 35 例。
 - 噪声组沿 +X 行进 3 m，车头不转，延迟 100 ms，横移响应 100%。只在观测的 Y 坐标加入标准差 1 cm 的独立高斯噪声，随机种子 0～99。实际位置误差用积分后的无噪声坐标计算。
-- 该对照只评估跟踪器。真实调度器、点云保护及日志另由 `tests/ros_motion.py`、`tests/test_motion.py` 和 `./run.sh drive-test` 验证。未建模轮胎摩擦、电机死区、碰撞、载荷惯量和传感器遮挡。
+- 该对照只评估跟踪器。真实调度器、点云保护及日志另由 `tests/integration/ros_motion.py`、`tests/unit/test_motion.py` 和 `./run.sh drive-test` 验证。未建模轮胎摩擦、电机死区、碰撞、载荷惯量和传感器遮挡。
 
 ## 同条件结果
 

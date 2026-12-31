@@ -24,7 +24,7 @@ from multi_robot_navigation.topology.topology_graph_data import TopologyGraphDat
 
 assert os.environ['ROS_AUTOMATIC_DISCOVERY_RANGE']=='LOCALHOST'
 assert int(os.environ['ROS_DOMAIN_ID']) >= 100
-ROOT=Path(__file__).resolve().parents[1]
+ROOT=Path(__file__).resolve().parents[2]
 
 
 def run(root):

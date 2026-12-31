@@ -47,6 +47,10 @@ public:
     {
         RCLCPP_INFO(this->get_logger(), "PGO node started");
         loadParameters();
+        m_on_input = declare_parameter<bool>("process_on_input", false);
+        m_pgo_config.loop_z_sigma_deg = declare_parameter<double>("loop_z_sigma_deg", 0.0);
+        if (!std::isfinite(m_pgo_config.loop_z_sigma_deg) || m_pgo_config.loop_z_sigma_deg < 0)
+            throw std::invalid_argument("Invalid loop rotation sigma");
         auto matrix = declare_parameter<std::vector<double>>("body_from_base", std::vector<double>{});
         if (!matrix.empty())
         {
@@ -82,7 +86,8 @@ public:
         m_sync = std::make_shared<message_filters::Synchronizer<message_filters::sync_policies::ApproximateTime<sensor_msgs::msg::PointCloud2, nav_msgs::msg::Odometry>>>(message_filters::sync_policies::ApproximateTime<sensor_msgs::msg::PointCloud2, nav_msgs::msg::Odometry>(10), m_cloud_sub, m_odom_sub);
         m_sync->setAgePenalty(0.1);
         m_sync->registerCallback(std::bind(&PGONode::syncCB, this, std::placeholders::_1, std::placeholders::_2));
-        m_timer = this->create_wall_timer(50ms, std::bind(&PGONode::timerCB, this));
+        if (!m_on_input)
+            m_timer = this->create_wall_timer(50ms, std::bind(&PGONode::timerCB, this));
         m_save_map_srv = this->create_service<interface::srv::SaveMaps>("/pgo/save_maps", std::bind(&PGONode::saveMapsCB, this, std::placeholders::_1, std::placeholders::_2));
     }
 
@@ -103,6 +108,9 @@ public:
         m_node_config.map_frame = config["map_frame"].as<std::string>();
         m_node_config.local_frame = config["local_frame"].as<std::string>();
 
+        m_pgo_config.loop_max_correction_m = config["loop_max_correction_m"].as<double>(0.10);
+        m_pgo_config.loop_max_correction_deg = config["loop_max_correction_deg"].as<double>(2.0);
+        m_pgo_config.loop_min_overlap = config["loop_min_overlap"].as<double>(0.50);
         m_pgo_config.key_pose_delta_deg = config["key_pose_delta_deg"].as<double>();
         m_pgo_config.key_pose_delta_trans = config["key_pose_delta_trans"].as<double>();
         m_pgo_config.loop_search_radius = config["loop_search_radius"].as<double>();
@@ -115,7 +123,7 @@ public:
     void syncCB(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &cloud_msg, const nav_msgs::msg::Odometry::ConstSharedPtr &odom_msg)
     {
 
-        std::lock_guard<std::mutex> lock(m_state.message_mutex);
+        std::unique_lock<std::mutex> lock(m_state.message_mutex);
         if (cloud_msg->header.stamp != odom_msg->header.stamp || cloud_msg->data.empty()) return;
         CloudWithPose cp;
         cp.pose.setTime(cloud_msg->header.stamp.sec, cloud_msg->header.stamp.nanosec);
@@ -136,6 +144,8 @@ public:
         cp.cloud = CloudType::Ptr(new CloudType);
         pcl::fromROSMsg(*cloud_msg, *cp.cloud);
         m_state.cloud_buffer.push(cp);
+        lock.unlock();
+        if (m_on_input) timerCB();
     }
 
     void sendBroadCastTF(builtin_interfaces::msg::Time &time)
@@ -222,17 +232,22 @@ public:
 
     void timerCB()
     {
-        if (m_state.cloud_buffer.size() == 0)
-            return;
-        CloudWithPose cp = m_state.cloud_buffer.back();
-        // 清理队列
+        // A burst can contain multiple valid scans. Preserve their timestamps
+        // for TF and keyframe selection, including when recording or saving.
+        std::queue<CloudWithPose> pending;
         {
             std::lock_guard<std::mutex> lock(m_state.message_mutex);
-            while (!m_state.cloud_buffer.empty())
-            {
-                m_state.cloud_buffer.pop();
-            }
+            pending.swap(m_state.cloud_buffer);
         }
+        while (!pending.empty())
+        {
+            processScan(pending.front());
+            pending.pop();
+        }
+    }
+
+    void processScan(CloudWithPose &cp)
+    {
         builtin_interfaces::msg::Time cur_time;
         cur_time.sec = cp.pose.sec;
         cur_time.nanosec = cp.pose.nsec;
@@ -422,6 +437,7 @@ private:
     Config m_pgo_config;
     NodeState m_state;
     std::shared_ptr<SimplePGO> m_pgo;
+    bool m_on_input = false;
     rclcpp::TimerBase::SharedPtr m_timer;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr m_loop_marker_pub;
     rclcpp::Service<interface::srv::SaveMaps>::SharedPtr m_save_map_srv;

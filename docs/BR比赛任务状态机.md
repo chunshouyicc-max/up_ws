@@ -1,5 +1,11 @@
 # ROBOCON 2027｜BR 比赛任务状态机
 
+[180 秒双车动态对抗](duel/README.md) · [对局复盘](duel/replay.html) · `./run.sh duel`（菜单 19，离线）
+
+[自主决策仿真](BR自主决策仿真.md) · [M01～M12 逐步结果](BR对抗仿真结果.md) · `./run.sh match-test`（离线，无动力）
+
+[BR 整场对抗策略](BR整场对抗策略.md) · [测试索引](../tests/README.md) · 本队 BR 比赛重试只回己方 L1，首次启动仍从地面出发。
+
 **默认先完成己方专属塔 A。每次空载时，BR 根据实际塔况和可取物料，决定自建公共塔 B、借塔封顶，或在条件允许时原塔翻顶。取货后只在当前载荷允许的动作中改选。**
 
 本文是比赛逻辑设计，供机械、电控、视觉与导航组联调。按 [中国赛区竞技赛 V4](https://www.robocon.org.cn/sys-nd/142.html) 和[规则原文](https://30049936.s21i.faiusr.com/61/1/ABUIABA9GAAg4uuc2QYorIuL5QQ.pdf)整理。与[早期双机战术](ROBOCON2027_双机对抗战术.md)冲突的取货安排，以本页的实际机构约束为准。

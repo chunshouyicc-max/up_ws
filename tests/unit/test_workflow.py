@@ -16,7 +16,7 @@ from br_bringup.wire import Receiver, frame
 from multi_robot_navigation.core.sweep import blocked, project
 from multi_robot_navigation.topology.topology_planner import TopologyPlanner
 
-ROOT=Path(__file__).resolve().parents[1]
+ROOT=Path(__file__).resolve().parents[2]
 
 
 def test_transfer(tmp_path):

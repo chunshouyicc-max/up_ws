@@ -1,0 +1,69 @@
+side_length_m: 0.2
+min_points: 100
+max_points: 4000
+depth_range_m:
+- 0.15
+- 4.0
+erode_px: 1
+max_border_contact_px: 8
+recover_clipped_planes: true
+plane_threshold_m: 0.005
+plane_min_points: 40
+max_planes: 3
+orthogonality_tolerance_deg: 18
+min_mask_iou: 0.65
+max_depth_rmse_m: 0.018
+min_depth_support: 0.8
+sparse_depth_validation:
+  min_agreement_fraction: 0.95
+  min_face_agreement_fraction: 0.80
+max_reprojection_px: 5.0
+color_min_points: 40
+color_agreement: 0.8
+thresholds_status: unvalidated
+multiframe:
+  enabled: false
+  reason: Requires verified static camera/object and instance association; do not
+    stack blindly
+registration:
+  voxel_scales_m:
+  - 0.006
+  - 0.003
+  distances_m:
+  - 0.02
+  - 0.01
+  iterations:
+  - 12
+  - 10
+  model_points: 2400
+single_face:
+  enabled: true
+  plane_threshold_m: 0.006
+  min_plane_support: 0.75
+  side_tolerance_m: 0.025
+  min_rectangle_fill: 0.88
+color_conflict_policy: geometry_only
+ambiguity_score_gap: 0.005
+ambiguity_distance_m: 0.015
+tracking:
+  enabled: true
+  max_age_s: 0.25
+  full_refresh_s: 0.5
+  min_mask_iou: 0.45
+  min_validation_iou: 0.75
+  max_depth_rmse_m: 0.012
+  max_nfev: 12
+  smoothing_enabled: true
+  smoothing_alpha: 0.25
+  stationary:
+    max_age_s: 0.5
+    full_refresh_s: 1.25
+    enabled: true
+    min_mask_iou: 0.82
+    lock_delay_s: 0.45
+    max_mask_center_shift_px: 2.0
+    anchor_shift_m: 0.005
+    max_depth_change_m: 0.008
+
+# Periodic segmentation while locked; RGB-D changes trigger immediate inference.
+locked_inference_hz: 5.0

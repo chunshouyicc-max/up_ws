@@ -1,0 +1,8 @@
+{
+  "start": 10000,
+  "seeds": 200,
+  "out": "log/duel/main",
+  "pace": 1.0,
+  "fault": 0.035,
+  "rival": null
+}

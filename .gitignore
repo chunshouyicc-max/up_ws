@@ -23,3 +23,7 @@ __pycache__/
 *.key
 .vscode/
 /field/areas/
+/vision/game_1/outputs/
+/vision/game_1/models/*.onnx
+/vision/game_1/build/
+!/vision/game_1/models/yolo11n_seg_train2_last.onnx

@@ -10,6 +10,7 @@ import numpy as np
 import yaml
 import rclpy
 from nav_msgs.msg import Odometry
+from tf2_msgs.msg import TFMessage
 from std_msgs.msg import String, Header
 from sensor_msgs_py.point_cloud2 import create_cloud
 from sensor_msgs.msg import PointCloud2, PointField
@@ -43,7 +44,7 @@ def mark_request(action,name):
     return future.result()
 
 
-def send(pos,offset,drift=0):
+def send(pos,offset,drift=0,delay=.13):
     stamp=rclpy.time.Time(nanoseconds=n.get_clock().now().nanoseconds-int(offset*1e9)).to_msg()
     points=model-pos+rng.normal(0,.001,model.shape)
     msg=create_cloud(Header(stamp=stamp,frame_id='body'),fields,
@@ -54,9 +55,19 @@ def send(pos,offset,drift=0):
     od.pose.pose.position.y=float(pos[1])
     odom.publish(od)
     cloud.publish(msg)
-    time.sleep(.13)
+    if delay:
+        time.sleep(delay)
+    return stamp
 
 
+map_stamps=[]
+def collect_tf(msg):
+    for tf in msg.transforms:
+        if tf.header.frame_id=='map' and tf.child_frame_id=='odom':
+            map_stamps.append(tf.header.stamp)
+
+
+n.create_subscription(TFMessage,'/tf',collect_tf,100)
 try:
     assert save.wait_for_service(timeout_sec=10)
     time.sleep(.6)
@@ -102,6 +113,13 @@ try:
         assert (path/'field_points.json').is_file()
         assert not snapshot().success
         print('PASS corrected point B, keyframe 11, change (m)',change)
+    # Several synchronized scans may arrive before the next 50 ms PGO tick.
+    burst=[send(np.zeros(3),0,.03,delay=0) for _ in range(6)]
+    deadline=time.monotonic()+3
+    while time.monotonic()<deadline and burst[-1] not in map_stamps:
+        rclpy.spin_once(n,timeout_sec=.05)
+    assert map_stamps[-len(burst):]==burst, (burst,map_stamps[-len(burst):])
+    print('PASS ordered map TF for every scan in a burst')
 finally:
     proc.send_signal(signal.SIGINT)
     try:

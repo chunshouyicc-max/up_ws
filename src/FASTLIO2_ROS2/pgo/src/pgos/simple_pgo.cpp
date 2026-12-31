@@ -1,7 +1,28 @@
 #include "simple_pgo.h"
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+
+namespace
+{
+constexpr double degrees = 180.0 / 3.14159265358979323846;
+constexpr size_t minSupport = 30;
+}
+
+bool SimplePGO::withinLimits(double displacement, double angle) const
+{
+    return displacement <= m_config.loop_max_correction_m &&
+           angle * degrees <= m_config.loop_max_correction_deg;
+}
 
 SimplePGO::SimplePGO(const Config &config) : m_config(config)
 {
+    if (!std::isfinite(config.loop_max_correction_m) || config.loop_max_correction_m <= 0 ||
+        !(config.loop_max_correction_deg > 0 && config.loop_max_correction_deg <= 180) ||
+        !(config.loop_min_overlap > 0 && config.loop_min_overlap <= 1))
+        throw std::invalid_argument("Invalid local loop correction limits or overlap");
+
     gtsam::ISAM2Params isam2_params;
     isam2_params.relinearizeThreshold = 0.01;
     isam2_params.relinearizeSkip = 1;
@@ -148,57 +169,148 @@ void SimplePGO::searchForLoopPairs()
     CloudType::Ptr source_cloud = getSubMap(m_key_poses.size() - 1, 0, m_config.submap_resolution);
     CloudType::Ptr align_cloud(new CloudType);
 
+    if (source_cloud->size() < minSupport || target_cloud->size() < minSupport)
+        return;
     m_icp.setInputSource(source_cloud);
     m_icp.setInputTarget(target_cloud);
     m_icp.align(*align_cloud);
 
-    if (!m_icp.hasConverged() || m_icp.getFitnessScore() > m_config.loop_score_tresh)
+    if (!m_icp.hasConverged() || !m_icp.getFinalTransformation().allFinite())
+        return;
+    const double score = m_icp.getFitnessScore();
+    if (!std::isfinite(score) || score > m_config.loop_score_tresh)
         return;
 
-    M4F loop_transform = m_icp.getFinalTransformation();
+    if (align_cloud->size() != source_cloud->size())
+        return;
+
+    // ICP operates on world-frame clouds. Evaluate motion at the sensor, not
+    // at the map origin, so a rotation far from the origin is treated correctly.
+    const auto transform = m_icp.getFinalTransformation().cast<double>().eval();
+    const M3D rotation = Eigen::Quaterniond(transform.block<3, 3>(0, 0)).normalized().toRotationMatrix();
+    const M3D r_refined = rotation * last_item.r_global;
+    const V3D t_refined = rotation * last_item.t_global + transform.block<3, 1>(0, 3);
+    const double shift = (t_refined - last_item.t_global).norm();
+    const double angle = Eigen::AngleAxisd(rotation).angle();
+    if (!withinLimits(shift, angle))
+    {
+        std::cerr << "PGO reject ICP " << cur_idx << " -> " << loop_idx
+                  << " shift_m=" << shift << " angle_deg=" << angle * degrees
+                  << " score=" << score << std::endl;
+        return;
+    }
+
+    // A low global MSE alone does not imply that most source points match.
+    // Compare capped residuals on the same points, using ICP's existing tree.
+    const auto tree = m_icp.getSearchMethodTarget();
+    const double radius = std::max(0.10, 2.0 * m_config.submap_resolution);
+    const double cap2 = 2.25 * radius * radius;
+    std::vector<int> indices(1);
+    std::vector<float> dist(1);
+    size_t supported = 0;
+    double before = 0, after = 0;
+    for (size_t i = 0; i < source_cloud->size(); ++i)
+    {
+        if (tree->nearestKSearch(source_cloud->at(i), 1, indices, dist) != 1)
+            return;
+        before += std::min(cap2, double(dist[0]));
+        if (tree->nearestKSearch(align_cloud->at(i), 1, indices, dist) != 1)
+            return;
+        after += std::min(cap2, double(dist[0]));
+        if (dist[0] <= radius * radius)
+            ++supported;
+    }
+    const double overlap = double(supported) / source_cloud->size();
+    if (supported < minSupport || overlap < m_config.loop_min_overlap ||
+        after > 1.05 * 1.05 * before + 1e-10 * source_cloud->size())
+    {
+        std::cerr << "PGO reject support " << cur_idx << " -> " << loop_idx
+                  << " overlap=" << overlap << " capped_error=" << before << " -> " << after << std::endl;
+        return;
+    }
 
     LoopPair one_pair;
     one_pair.source_id = cur_idx;
     one_pair.target_id = loop_idx;
-    one_pair.score = m_icp.getFitnessScore();
-    M3D r_refined = loop_transform.block<3, 3>(0, 0).cast<double>() * m_key_poses[cur_idx].r_global;
-    V3D t_refined = loop_transform.block<3, 3>(0, 0).cast<double>() * m_key_poses[cur_idx].t_global + loop_transform.block<3, 1>(0, 3).cast<double>();
+    one_pair.score = std::max(score, 1e-10);
     one_pair.r_offset = m_key_poses[loop_idx].r_global.transpose() * r_refined;
     one_pair.t_offset = m_key_poses[loop_idx].r_global.transpose() * (t_refined - m_key_poses[loop_idx].t_global);
     m_cache_pairs.push_back(one_pair);
-    m_history_pairs.emplace_back(one_pair.target_id, one_pair.source_id);
+}
+
+// Try the loop on a private solver. Never clip only the published TF while
+// leaving an unsafe constraint in the graph or in saved waypoint anchors.
+bool SimplePGO::tryLoopUpdate(gtsam::Values &estimate)
+{
+    auto trial = std::make_shared<gtsam::ISAM2>(*m_isam2);
+    auto graph = m_graph;
+    for (const auto &pair : m_cache_pairs)
+    {
+        gtsam::Vector6 variances = gtsam::Vector6::Constant(pair.score);
+        // Pose3 tangent order is rotation then translation. Local Z approximates
+        // heading only for upright scans. Keep the legacy model on steep slopes.
+        const auto &source = m_key_poses[pair.source_id];
+        const auto &target = m_key_poses[pair.target_id];
+        if (m_config.loop_z_sigma_deg > 0 && source.r_global(2, 2) > 0.95 &&
+            target.r_global(2, 2) > 0.95 &&
+            Eigen::AngleAxisd(source.r_global.transpose() * target.r_global * pair.r_offset).angle() < 0.035)
+        {
+            const double sigma = m_config.loop_z_sigma_deg * std::acos(-1.0) / 180.0;
+            variances(2) = std::min(pair.score, sigma * sigma);
+        }
+        graph.add(gtsam::BetweenFactor<gtsam::Pose3>(pair.target_id, pair.source_id,
+                                                   gtsam::Pose3(gtsam::Rot3(pair.r_offset),
+                                                                gtsam::Point3(pair.t_offset)),
+                                                   gtsam::noiseModel::Diagonal::Variances(variances)));
+    }
+    trial->update(graph, m_initial_values);
+    for (int i = 0; i < 5; ++i)
+        trial->update();
+    estimate = trial->calculateBestEstimate();
+    for (size_t i = 0; i < m_key_poses.size(); ++i)
+    {
+        const auto pose = estimate.at<gtsam::Pose3>(i);
+        const auto &prior = m_key_poses[i];
+        const double shift = (pose.translation() - prior.t_global).norm();
+        const double angle = Eigen::AngleAxisd(prior.r_global.transpose() * pose.rotation().matrix()).angle();
+        if (!withinLimits(shift, angle))
+        {
+            std::cerr << "PGO reject graph at key " << i << " shift_m=" << shift
+                      << " angle_deg=" << angle * degrees << std::endl;
+            return false;
+        }
+    }
+    m_isam2.swap(trial);
+    for (const auto &pair : m_cache_pairs)
+        m_history_pairs.emplace_back(pair.target_id, pair.source_id);
+    return true;
 }
 
 void SimplePGO::smoothAndUpdate()
 {
-    bool has_loop = !m_cache_pairs.empty();
-    // 添加回环因子
-    if (has_loop)
+    gtsam::Values estimate_values;
+    bool accepted = false;
+    if (!m_cache_pairs.empty())
     {
-        for (LoopPair &pair : m_cache_pairs)
+        try
         {
-            m_graph.add(gtsam::BetweenFactor<gtsam::Pose3>(pair.target_id, pair.source_id,
-                                                           gtsam::Pose3(gtsam::Rot3(pair.r_offset),
-                                                                        gtsam::Point3(pair.t_offset)),
-                                                           gtsam::noiseModel::Diagonal::Variances(gtsam::Vector6::Ones() * pair.score)));
+            accepted = tryLoopUpdate(estimate_values);
         }
-        std::vector<LoopPair>().swap(m_cache_pairs);
+        catch (const std::runtime_error &error)
+        {
+            std::cerr << "PGO rejected trial optimization: " << error.what() << std::endl;
+        }
     }
-    // smooth and mapping
-    m_isam2->update(m_graph, m_initial_values);
-    m_isam2->update();
-    if (has_loop)
+    if (!accepted)
     {
+        m_isam2->update(m_graph, m_initial_values);
         m_isam2->update();
-        m_isam2->update();
-        m_isam2->update();
-        m_isam2->update();
+        estimate_values = m_isam2->calculateBestEstimate();
     }
+    m_cache_pairs.clear();
     m_graph.resize(0);
     m_initial_values.clear();
 
-    // update key poses
-    gtsam::Values estimate_values = m_isam2->calculateBestEstimate();
     for (size_t i = 0; i < m_key_poses.size(); i++)
     {
         gtsam::Pose3 pose = estimate_values.at<gtsam::Pose3>(i);

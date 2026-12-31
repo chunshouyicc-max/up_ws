@@ -150,7 +150,7 @@ void LidarProcessor::initCloudMap(PointVec &point_vec)
     m_ikdtree->Build(point_vec);
 }
 
-void LidarProcessor::process(SyncPackage &package)
+bool LidarProcessor::process(SyncPackage &package)
 {
     // m_kf->setLossFunction([&](State &s, SharedState &d)
     //                       { updateLossFunc(s, d); });
@@ -179,8 +179,14 @@ void LidarProcessor::process(SyncPackage &package)
         m_effect_norm_vec->resize(size);
     }
     trimCloudMap();
-    m_kf->update();
+    const auto prior = m_kf->x();
+    m_quality = ScanQuality{};
+    if (!m_kf->update())
+        return false;
+    m_quality.correction = (m_kf->x().t_wi - prior.t_wi).norm();
+    m_quality.rotation = Eigen::AngleAxisd(prior.r_wi.transpose() * m_kf->x().r_wi).angle();
     incrCloudMap();
+    return true;
 }
 
 void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
@@ -200,7 +206,7 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
         point_world.y = point_world_vec(1);
         point_world.z = point_world_vec(2);
         point_world.intensity = point_body.intensity;
-        std::vector<float> point_sq_dist(m_config.near_search_num);
+        thread_local std::vector<float> point_sq_dist;
         auto &points_near = m_nearest_points[i];
         m_ikdtree->Nearest_Search(point_world, m_config.near_search_num, points_near, point_sq_dist);
         if (points_near.size() >= static_cast<size_t>(m_config.near_search_num) && point_sq_dist[m_config.near_search_num - 1] <= 5)
@@ -212,7 +218,7 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
 
         Eigen::Vector4d pabcd;
         m_point_selected_flag[i] = false;
-        if (esti_plane(points_near, 0.1, pabcd))
+        if (esti_plane(points_near, m_config.plane_fit_tolerance, pabcd))
         {
             double pd2 = pabcd(0) * point_world_vec(0) + pabcd(1) * point_world_vec(1) + pabcd(2) * point_world_vec(2) + pabcd(3);
             double s = 1 - 0.9 * std::fabs(pd2) / std::sqrt(point_body_vec.norm());
@@ -236,13 +242,15 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
         m_effect_norm_vec->points[effect_feat_num] = m_norm_vec->points[i];
         effect_feat_num++;
     }
+    m_quality.points = size;
+    m_quality.inliers = effect_feat_num;
     if (effect_feat_num < 1)
     {
         share_data.valid = false;
-        std::cerr << "NO Effective Points!" << std::endl;
         return;
     }
     share_data.valid = true;
+    double squared = 0;
     share_data.H.setZero();
     share_data.b.setZero();
     Eigen::Matrix<double, 1, 12> J;
@@ -252,6 +260,7 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
         const PointType &laser_p = m_effect_cloud_lidar->points[i];
         const PointType &norm_p = m_effect_norm_vec->points[i];
         Eigen::Vector3d laser_p_vec(laser_p.x, laser_p.y, laser_p.z);
+        squared += double(norm_p.intensity) * norm_p.intensity;
         Eigen::Vector3d norm_vec(norm_p.x, norm_p.y, norm_p.z);
         Eigen::Matrix<double, 1, 3> B = -norm_vec.transpose() * state.r_wi * Sophus::SO3d::hat(state.r_il * laser_p_vec + state.t_il);
         J.block<1, 3>(0, 0) = B;
@@ -263,9 +272,20 @@ void LidarProcessor::updateLossFunc(State &state, SharedState &share_data)
             J.block<1, 3>(0, 6) = C;
             J.block<1, 3>(0, 9) = D;
         }
-        share_data.H += J.transpose() * m_config.lidar_cov_inv * J;
-        share_data.b += J.transpose() * m_config.lidar_cov_inv * norm_p.intensity;
+        // Fixed extrinsics leave the last six Jacobian columns identically zero.
+        if (!m_config.esti_il)
+        {
+            share_data.H.topLeftCorner<6, 6>() += J.head<6>().transpose() * m_config.lidar_cov_inv * J.head<6>();
+            share_data.b.head<6>() += J.head<6>().transpose() * m_config.lidar_cov_inv * norm_p.intensity;
+        }
+        else
+        {
+            share_data.H += J.transpose() * m_config.lidar_cov_inv * J;
+            share_data.b += J.transpose() * m_config.lidar_cov_inv * norm_p.intensity;
+        }
     }
+    m_quality.rms = std::sqrt(squared / effect_feat_num);
+    m_quality.information = share_data.H.topLeftCorner<6,6>();
 }
 
 CloudType::Ptr LidarProcessor::transformCloud(CloudType::Ptr inp, const M3D &r, const V3D &t)

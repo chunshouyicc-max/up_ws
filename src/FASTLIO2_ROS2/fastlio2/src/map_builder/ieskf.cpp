@@ -75,7 +75,7 @@ void IESKF::predict(const Input &inp, double dt, const M12D &Q)
     m_P = m_F * m_P * m_F.transpose() + m_G * Q * m_G.transpose();
 }
 
-void IESKF::update()
+bool IESKF::update()
 {
     State predict_x = m_x;
     SharedState shared_data;
@@ -89,7 +89,11 @@ void IESKF::update()
     {
         m_loss_func(m_x, shared_data);
         if (!shared_data.valid)
-            break;
+        {
+            // Retain the IMU prediction and its covariance for the next scan.
+            m_x = predict_x;
+            return false;
+        }
         H.setZero();
         b.setZero();
         delta = m_x - predict_x;
@@ -104,6 +108,11 @@ void IESKF::update()
 
         delta = -H.inverse() * b;
 
+        if (!delta.allFinite())
+        {
+            m_x = predict_x;
+            return false;
+        }
         m_x += delta;
         shared_data.iter_num += 1;
 
@@ -116,5 +125,12 @@ void IESKF::update()
     // L.block<3, 3>(6, 6) = JrInv(delta.segment<3>(6));
     L.block<3, 3>(0, 0) = Jr(delta.segment<3>(0));
     L.block<3, 3>(6, 6) = Jr(delta.segment<3>(6));
-    m_P = L * H.inverse() * L.transpose();
+    const M21D posterior = L * H.inverse() * L.transpose();
+    if (!shared_data.iter_num || !posterior.allFinite())
+    {
+        m_x = predict_x;
+        return false;
+    }
+    m_P = posterior;
+    return true;
 }

@@ -1,9 +1,9 @@
 #include "commons.h"
-bool esti_plane(PointVec &points, const double &thresh, V4D &out)
+template<int Rows>
+static V3D solvePlane(const PointVec &points)
 {
-    Eigen::MatrixXd A(points.size(), 3);
-    Eigen::MatrixXd b(points.size(), 1);
-    A.setZero();
+    Eigen::Matrix<double, Rows, 3> A(points.size(), 3);
+    Eigen::Matrix<double, Rows, 1> b(points.size(), 1);
     b.setOnes();
     b *= -1.0;
     for (size_t i = 0; i < points.size(); i++)
@@ -12,7 +12,13 @@ bool esti_plane(PointVec &points, const double &thresh, V4D &out)
         A(i, 1) = points[i].y;
         A(i, 2) = points[i].z;
     }
-    V3D normvec = A.colPivHouseholderQr().solve(b);
+    return A.colPivHouseholderQr().solve(b);
+}
+
+bool esti_plane(PointVec &points, const double &thresh, V4D &out)
+{
+    // Avoid dynamic QR workspace allocations for the standard five neighbors.
+    const V3D normvec = points.size() == 5 ? solvePlane<5>(points) : solvePlane<Eigen::Dynamic>(points);
     double norm = normvec.norm();
     out[0] = normvec(0) / norm;
     out[1] = normvec(1) / norm;

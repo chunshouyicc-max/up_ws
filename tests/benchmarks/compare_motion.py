@@ -11,7 +11,7 @@ import sys
 from types import ModuleType
 import yaml
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 PKG = Path('src/multi_robot_navigation')
 sys.path.insert(0, str(ROOT / PKG))
 BASE = '3915f848456133e752f5ef1ddc506034fc9197c7'

@@ -26,7 +26,7 @@ from multi_robot_navigation.scripts.nav_scheduler import NavScheduler
 from multi_robot_navigation.topology.topology_graph_data import TopologyGraphData
 from multi_robot_navigation.topology.topology_planner import TopologyPlanner
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 MODEL = yaml.safe_load((ROOT/'field/arena_v4.yaml').read_text())
 EMPTY = np.empty((0,2))
 FLOOR = np.mgrid[-3:3:.10,-3:3:.10].reshape(2,-1).T

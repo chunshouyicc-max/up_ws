@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from pathlib import Path
 import numpy as np
 import yaml
@@ -21,12 +22,12 @@ def load(path):
     return yaml.safe_load(path.read_text())
 
 
-def static(parent, child, transform):
+def static(parent, child, transform, remappings):
     args = []
     for key, value in zip(('x','y','z','roll','pitch','yaw'), xyzrpy(transform)):
         args.extend(['--'+key, str(value)])
     return Node(package='tf2_ros', executable='static_transform_publisher',
-                name='tf_'+child, arguments=args+['--frame-id',parent,'--child-frame-id',child])
+                name='tf_'+child, remappings=remappings, arguments=args+['--frame-id',parent,'--child-frame-id',child])
 
 
 def start(ctx):
@@ -34,16 +35,37 @@ def start(ctx):
     root = Path(os.environ['UP_WS'])
     cfg = root/'field'
     mode = a['mode']
+    session = a['retry_session']
+    wide = a['wide_retry']=='true'
+    if wide and (not session or mode!='auto'):
+        raise ValueError('Wide matching requires a managed map session')
+    if session and (not re.fullmatch(r'e[0-9a-f]{12}', session) or mode not in ('auto','slam','odom')):
+        raise ValueError('Invalid retry session or mode')
+    if mode == 'odom' and not session:
+        raise ValueError('Fixed-anchor odometry is for managed rehearsals only')
+    # The preview supervisor alone owns the public command topic in this mode.
+    def scoped(topic):
+        return '/br/retry/' + session + topic if session else topic
+
+    def isolate(*topics):
+        return [(topic, scoped(topic)) for topic in topics] if session else []
+    # Only raw sensors cross a retry boundary. Isolate TF (including cached
+    # static transforms), match messages, plans and commands per acquisition.
+    tf = isolate('/tf', '/tf_static')
+    samples = isolate('/fastlio2/lio_odom', '/fastlio2/body_cloud', '/fastlio2/navigation_cloud')
+    icp = isolate('/localizer/match_status', '/localizer/matched_pose', '/localizer/relocalize',
+                  '/localizer/relocalize_check')
     site = root/'maps'/a['site']
-    lio_file = share('fastlio2')/'config/lio.yaml'
+    ready = a['process_on_input'] == 'true'
+    lio_file = share('fastlio2')/'config'/a['lio_config']
     robot = load(cfg/'robot.yaml')
     i_b, i_l = extrinsics(robot, load(lio_file))
-    nav = mode in ('auto','slam','control')
+    nav = mode in ('auto','slam','control','odom')
     camera = None
     if nav and a['camera']=='true' and robot.get('base_from_depth_optical') is not None:
         camera = dict(frame=robot['depth_optical_frame'],topic=robot['depth_points_topic'],
                       matrix=pose(robot['base_from_depth_optical']).tolist())
-    nodes = [static('body','base_link',i_b), static('body','livox_frame',i_l)]
+    nodes = [static('body','base_link',i_b,tf), static('body','livox_frame',i_l,tf)]
     if a['sensor'] == 'true':
         nodes.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(
             str(share('livox_ros_driver2')/'launch_ROS2/msg_MID360_launch.py'))))
@@ -53,13 +75,16 @@ def start(ctx):
             launch_arguments={'align_depth.enable':'true',
                                         'pointcloud.enable':'true' if camera else 'false'}.items()))
     nodes.append(Node(package='fastlio2', executable='lio_node',namespace='fastlio2',
-                      parameters=[{'config_path':str(lio_file)}]))
-    if mode != 'localization':
+                      additional_env={'OMP_WAIT_POLICY':'PASSIVE'} if ready else {},
+                      remappings=tf + samples + isolate('/fastlio2/quality'),
+                      parameters=[{'config_path':str(lio_file), 'process_on_input':ready}]))
+    if mode not in ('localization','odom') and not (session and mode == 'auto'):
         # During automatic selection neither candidate may publish /tf directly.
         nodes.append(Node(package='pgo', executable='pgo_node', namespace='pgo',
             parameters=[{'config_path':str(share('pgo')/'config/pgo.yaml'),
+                         'process_on_input':ready, 'loop_z_sigma_deg':float(a['loop_z_sigma_deg']),
                          'body_from_base':i_b.flatten().tolist()}],
-            remappings=[] if mode == 'mapping' else [('/tf','/br/slam_tf')]))
+            remappings=[] if mode == 'mapping' else samples + [('/tf',scoped('/br/slam_tf'))]))
     if mode == 'mapping':
         return nodes
 
@@ -71,7 +96,7 @@ def start(ctx):
     pcd = site/'map.pcd'
     candidate = ''
     alignment = [0.0]*6
-    if mode != 'slam':
+    if mode not in ('slam','odom'):
         try:
             data = load(site/'alignment.yaml')
             if not isinstance(data,dict) or data['map_sha256'] != digest(pcd):
@@ -79,18 +104,22 @@ def start(ctx):
             alignment = xyzrpy(pose(data['field_from_map']))
             candidate = str(pcd)
         except (ValueError,TypeError,KeyError,OSError,yaml.YAMLError) as exc:
-            if mode == 'localization':
+            if mode == 'localization' or session:
                 raise
             print('No usable calibrated map; using fixed-start SLAM:',exc,flush=True)
     if candidate:
         nodes.append(Node(package='localizer', executable='localizer_node', namespace='localizer',
-            parameters=[{'config_path':str(share('localizer')/'config/localizer.yaml')}],
-            remappings=[('/tf','/br/localization_tf')]))
+            parameters=[{'config_path':str(share('localizer')/'config/localizer.yaml'),
+                         'require_support':bool(session), 'wide_retry':wide,
+                         'body_from_base':i_b.flatten().tolist()}],
+            remappings=samples + icp + [('/tf',scoped('/br/localization_tf'))]))
     timeout = float(a['timeout'])
     if not np.isfinite(timeout) or timeout <= 0:
         raise ValueError('Expected positive timeout')
     nodes.append(Node(package='br_bringup', executable='selector',
-        parameters=[{'mode':mode, 'pcd':candidate, 'alignment':alignment,
+        remappings=tf + samples + icp + isolate('/br/position_source','/br/slam_tf','/br/localization_tf'),
+        parameters=[{'mode':'localization' if session and candidate else mode,
+                     'managed':bool(session), 'wide_retry':wide, 'pcd':candidate, 'alignment':alignment,
                      'start_pose':start_pose,'body_from_base':xyzrpy(i_b),'timeout':timeout}]))
     if nav:
         graph = cfg/'topology_map.json'
@@ -113,6 +142,7 @@ def start(ctx):
         if not area:
             print('未加载场地实测边界，仅沿已核验拓扑边预览，不允许局部绕行',flush=True)
         nodes.append(Node(package='multi_robot_navigation',executable='br_perception',
+            remappings=tf + samples + isolate('/br/nav_cloud'),
             additional_env={'BR_DEPTH_CLOUD':json.dumps(camera),'OPENBLAS_NUM_THREADS':'1',
                             'BR_SELF_MASKS':json.dumps(robot.get('self_masks',{}).get(a['payload'],[]))},
             parameters=[{'base_from_imu':np.linalg.inv(i_b).flatten().tolist()}]))
@@ -124,13 +154,20 @@ def start(ctx):
                 parameters=[{'omni':True,'dense_cloud':True,'global_frame':'field','tf_timeout':0.35,
                              'cloud_guard':a['guard']=='true','payload':a['payload'],
                              'base_from_imu':np.linalg.inv(i_b).flatten().tolist()}],
-                remappings=[('/cmd_vel',('/br/serial/cmd_vel' if os.getenv('BR_NAV_UART') == '1' else '/br/preview/cmd_vel'))]))
+                remappings=tf + samples + [('/cmd_vel',scoped(('/br/serial/cmd_vel' if os.getenv('BR_NAV_UART') == '1' else '/br/preview/cmd_vel')))] + isolate(
+                    '/br/nav_cloud','/global_plan','/br/local_costmap',
+                    '/nav_goal_name','/nav_path','/nav_cancel','/nav_pause','/nav_resume',
+                    '/nav_stopped','/nav_complete','/navigation_complete','/br/navigation_result',
+                    '/br/route_blocked','/br/controller_ready','/br/planner_ready')))
     return nodes
 
 
 def generate_launch_description():
-    choices = dict(mode=['mapping','localization','control','auto','slam'],site=['school','test','match'],
+    choices = dict(wide_retry=['false','true'],process_on_input=['false','true'], mode=['mapping','localization','control','auto','slam','odom'],site=['school','test','match'],
                    team=['red','blue'],payload=['empty','earth','sky'],start=['ground1','ground2','l1'],
+                   lio_config=['lio.yaml','mid360_03.yaml','mid360_03_xy.yaml','mid360_03_xyz.yaml','mid360_03_single.yaml','mid360_03_front.yaml','mid360_03_seed.yaml'],
                    sensor=['false','true'],guard=['true','false'],camera=['false','true'])
     return LaunchDescription([DeclareLaunchArgument(k,default_value=v[0],choices=v)
-                              for k,v in choices.items()]+[DeclareLaunchArgument('timeout', default_value='5.0'),OpaqueFunction(function=start)])
+                              for k,v in choices.items()]+[DeclareLaunchArgument('retry_session', default_value=''),
+                              DeclareLaunchArgument('timeout', default_value='5.0'),
+                              DeclareLaunchArgument('loop_z_sigma_deg', default_value='0.0'),OpaqueFunction(function=start)])

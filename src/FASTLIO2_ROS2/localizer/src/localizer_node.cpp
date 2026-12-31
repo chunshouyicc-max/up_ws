@@ -39,6 +39,7 @@ struct NodeState
     bool new_scan = false;
     bool service_received = false;
     bool localize_success = false;
+    unsigned confirmed_scans = 0;
     rclcpp::Time last_send_tf_time = rclcpp::Clock().now();
     builtin_interfaces::msg::Time last_message_time;
     CloudType::Ptr last_cloud = std::make_shared<CloudType>();
@@ -66,6 +67,20 @@ public:
         m_sync = std::make_shared<message_filters::Synchronizer<message_filters::sync_policies::ApproximateTime<sensor_msgs::msg::PointCloud2, nav_msgs::msg::Odometry>>>(message_filters::sync_policies::ApproximateTime<sensor_msgs::msg::PointCloud2, nav_msgs::msg::Odometry>(10), m_cloud_sub, m_odom_sub);
         m_sync->setAgePenalty(0.1);
         m_sync->registerCallback(std::bind(&LocalizerNode::syncCB, this, std::placeholders::_1, std::placeholders::_2));
+        m_localizer_config.require_support = declare_parameter<bool>("require_support", false);
+        m_wide = declare_parameter<bool>("wide_retry", false);
+        if (m_wide)
+        {
+            const auto values = declare_parameter<std::vector<double>>("body_from_base", std::vector<double>{});
+            if (!m_localizer_config.require_support || values.size() != 16)
+                throw std::invalid_argument("wide_retry requires guarded matching and body_from_base");
+            m_body_base = Eigen::Map<const Eigen::Matrix<double,4,4,Eigen::RowMajor>>(values.data()).cast<float>();
+            if (!m_body_base.allFinite() || !m_body_base.topLeftCorner<3,3>().isUnitary(1.e-4f) ||
+                m_body_base.topLeftCorner<3,3>().determinant() < 0 ||
+                !m_body_base.row(3).isApprox(Eigen::RowVector4f(0,0,0,1)))
+                throw std::invalid_argument("invalid body_from_base");
+        }
+        matched_ = create_publisher<geometry_msgs::msg::PoseStamped>("matched_pose", 5);
         m_localizer = std::make_shared<ICPLocalizer>(m_localizer_config);
 
         m_reloc_srv = this->create_service<interface::srv::Relocalize>("relocalize", std::bind(&LocalizerNode::relocCB, this, std::placeholders::_1, std::placeholders::_2));
@@ -114,7 +129,12 @@ public:
 
         rclcpp::Duration diff = rclcpp::Clock().now() - m_state.last_send_tf_time;
 
-        bool update_tf = diff.seconds() > (1.0 / m_config.update_hz) && m_state.message_received;
+        // A stationary acquisition needs two distinct observations. Limit the
+        // short burst to startup, keeping the normal tracking frequency.
+        const double period = 1.0 / m_config.update_hz;
+        const bool acquiring = m_localizer_config.require_support && m_state.confirmed_scans < 2;
+        const bool update_tf = diff.seconds() > (acquiring ? std::min(.30, period) : period)
+                               && m_state.message_received;
 
         if (!update_tf)
         {
@@ -127,13 +147,13 @@ public:
         M4F initial_guess = M4F::Identity();
         if (m_state.service_received)
         {
-            std::lock_guard<std::mutex>(m_state.service_mutex);
+            std::lock_guard<std::mutex> lock(m_state.service_mutex);
             initial_guess = m_state.initial_guess;
             // m_state.service_received = false;
         }
         else
         {
-            std::lock_guard<std::mutex>(m_state.message_mutex);
+            std::lock_guard<std::mutex> lock(m_state.message_mutex);
             initial_guess.block<3, 3>(0, 0) = (m_state.last_offset_r * m_state.last_r).cast<float>();
             initial_guess.block<3, 1>(0, 3) = (m_state.last_offset_r * m_state.last_t + m_state.last_offset_t).cast<float>();
         }
@@ -142,7 +162,7 @@ public:
         V3D current_local_t;
         builtin_interfaces::msg::Time current_time;
         {
-            std::lock_guard<std::mutex>(m_state.message_mutex);
+            std::lock_guard<std::mutex> lock(m_state.message_mutex);
             current_local_r = m_state.last_r;
             current_local_t = m_state.last_t;
             current_time = m_state.last_message_time;
@@ -150,13 +170,25 @@ public:
         }
 
         const M4F prior = initial_guess;
-        bool result = m_localizer->align(initial_guess) && initial_guess.allFinite();
+        // Only the first explicit, stationary request of a new retry graph.
+        // Neither tracking nor automatic recovery may use the wider gate.
+        const bool wide = m_wide && acquiring && m_state.service_received;
+        m_wide = false;
+        bool result = (wide ? m_localizer->acquireWide(initial_guess, m_body_base, *m_state.last_cloud)
+                       : acquiring && m_state.service_received
+                       ? m_localizer->acquire(initial_guess)
+                       : m_localizer->align(initial_guess)) && initial_guess.allFinite();
+        if (!result && m_localizer_config.require_support)
+            RCLCPP_WARN(get_logger(), "Map alignment rejected: %s", m_localizer->rejection());
         if (result)
         {
             // Reject large jumps, especially a symmetric solution on a different level.
-            const auto delta = prior.block<3,3>(0,0).transpose() * initial_guess.block<3,3>(0,0);
-            result = (prior.block<3,1>(0,3) - initial_guess.block<3,1>(0,3)).norm() < 0.20f
-                     && Eigen::AngleAxisf(delta).angle() < 0.174533f;
+            const M4F before = wide ? M4F(prior * m_body_base) : prior;
+            const M4F after = wide ? M4F(initial_guess * m_body_base) : initial_guess;
+            const M3F delta = before.topLeftCorner<3,3>().transpose() * after.topLeftCorner<3,3>();
+            result = (before.block<3,1>(0,3) - after.block<3,1>(0,3)).norm() < (wide ? .33f : .20f)
+                     && Eigen::AngleAxisf(delta).angle() < (wide ? .38397244f : .174533f);
+            if (!result) RCLCPP_WARN(get_logger(), "Map alignment exceeds local pose gate");
         }
         std_msgs::msg::Bool status;
         status.data = result;
@@ -165,11 +197,24 @@ public:
         {
             M3D map_body_r = initial_guess.block<3, 3>(0, 0).cast<double>();
             V3D map_body_t = initial_guess.block<3, 1>(0, 3).cast<double>();
+            geometry_msgs::msg::PoseStamped matched;
+            matched.header.frame_id = m_config.map_frame;
+            matched.header.stamp = current_time;
+            matched.pose.position.x = map_body_t.x();
+            matched.pose.position.y = map_body_t.y();
+            matched.pose.position.z = map_body_t.z();
+            const Eigen::Quaterniond q(map_body_r);
+            matched.pose.orientation.x = q.x();
+            matched.pose.orientation.y = q.y();
+            matched.pose.orientation.z = q.z();
+            matched.pose.orientation.w = q.w();
+            matched_->publish(matched);
+            if (m_state.confirmed_scans < 2) ++m_state.confirmed_scans;
             m_state.last_offset_r = map_body_r * current_local_r.transpose();
             m_state.last_offset_t = -map_body_r * current_local_r.transpose() * current_local_t + map_body_t;
             if (!m_state.localize_success && m_state.service_received)
             {
-                std::lock_guard<std::mutex>(m_state.service_mutex);
+                std::lock_guard<std::mutex> lock(m_state.service_mutex);
                 m_state.localize_success = true;
                 m_state.service_received = false;
             }
@@ -186,8 +231,13 @@ public:
     void syncCB(const sensor_msgs::msg::PointCloud2::ConstSharedPtr &cloud_msg, const nav_msgs::msg::Odometry::ConstSharedPtr &odom_msg)
     {
 
-        std::lock_guard<std::mutex>(m_state.message_mutex);
+        std::lock_guard<std::mutex> lock(m_state.message_mutex);
 
+        if (cloud_msg->header.stamp != odom_msg->header.stamp || cloud_msg->data.empty() ||
+            cloud_msg->header.frame_id != odom_msg->child_frame_id ||
+            odom_msg->header.frame_id != m_config.local_frame ||
+            (m_state.message_received && rclcpp::Time(cloud_msg->header.stamp) <= rclcpp::Time(m_state.last_message_time)))
+            return;
         pcl::fromROSMsg(*cloud_msg, *m_state.last_cloud);
 
         m_state.last_r = Eigen::Quaterniond(odom_msg->pose.pose.orientation.w,
@@ -230,6 +280,7 @@ public:
         m_state.localize_success = false;
         m_state.service_received = false;
         m_state.new_scan = false;
+        m_state.confirmed_scans = 0;
         std::string pcd_path = request->pcd_path;
         float x = request->x;
         float y = request->y;
@@ -256,7 +307,7 @@ public:
             return;
         }
         {
-            std::lock_guard<std::mutex>(m_state.message_mutex);
+            std::lock_guard<std::mutex> lock(m_state.message_mutex);
             m_state.initial_guess.setIdentity();
             m_state.initial_guess.block<3, 3>(0, 0) = (yaw_angle * pitch_angle * roll_angle).toRotationMatrix().cast<float>();
             m_state.initial_guess.block<3, 1>(0, 3) = V3F(x, y, z);
@@ -271,7 +322,7 @@ public:
 
     void relocCheckCB(const std::shared_ptr<interface::srv::IsValid::Request> request, std::shared_ptr<interface::srv::IsValid::Response> response)
     {
-        std::lock_guard<std::mutex>(m_state.service_mutex);
+        std::lock_guard<std::mutex> lock(m_state.service_mutex);
         (void)request;
         const double age = (now() - rclcpp::Time(m_state.last_message_time)).seconds();
         response->valid = m_state.localize_success && age >= -0.05 && age < 0.35;
@@ -293,9 +344,12 @@ public:
 
 private:
     rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr match_status_;
+    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr matched_;
     NodeConfig m_config;
     NodeState m_state;
 
+    bool m_wide = false;
+    M4F m_body_base = M4F::Identity();
     ICPConfig m_localizer_config;
     std::shared_ptr<ICPLocalizer> m_localizer;
     message_filters::Subscriber<sensor_msgs::msg::PointCloud2> m_cloud_sub;

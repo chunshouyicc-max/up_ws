@@ -1,0 +1,4 @@
+b55d3e508e90c39096c7719aa4c668073e85eca65b5616acc8b99151702dd577  src/br_bringup/br_bringup/match.py
+2321ef189b3e840e6d1f787897dfe89d61e1ed681881b9696f613a988a001c0e  src/br_bringup/br_bringup/duel.py
+2f43ccb5a500058e14d269cbe3d7977801ed5390dc44e2f99b5a21727c231a81  tests/strategy/tournament.py
+4599333680bde46897dea4e7b5d722977b7bcec99fb03f9656c5fabcc4114033  docs/duel/plan.md

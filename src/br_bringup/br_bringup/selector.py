@@ -6,7 +6,7 @@ from scipy.spatial.transform import Rotation
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy
-from geometry_msgs.msg import TransformStamped
+from geometry_msgs.msg import TransformStamped, PoseStamped
 from nav_msgs.msg import Odometry
 from tf2_msgs.msg import TFMessage
 from tf2_ros import TransformBroadcaster, StaticTransformBroadcaster
@@ -39,6 +39,12 @@ class Selector(Node):
         def param(key, default):
             return self.declare_parameter(key, default).value
         self.mode = param('mode', 'auto')
+        self.managed = param('managed', False)
+        self.wide_retry = param('wide_retry',False) and self.managed and self.mode=='localization'
+        self.recovery = None
+        self.recovery_attempted = False
+        self.last_fix = self.last_correction = self.last_match = None
+        self.confirmed_ns = -1
         self.timeout = param('timeout', 5.0)
         self.pcd = param('pcd', '')
         self.f_m = pose(param('alignment', [0.0]*6))
@@ -61,6 +67,8 @@ class Selector(Node):
         self.client = self.create_client(Relocalize, '/localizer/relocalize')
         self.create_subscription(Odometry, '/fastlio2/lio_odom', self.odom, 10)
         self.create_subscription(Bool, '/localizer/match_status', self.match, 5)
+        if self.managed:
+            self.create_subscription(PoseStamped, '/localizer/matched_pose', self.confirmed, 5)
         for key in ('slam','localization'):
             self.create_subscription(TFMessage, '/br/'+key+'_tf',
                                      lambda msg, k=key: self.candidate(k,msg), 10)
@@ -76,14 +84,45 @@ class Selector(Node):
         self.source = 'blocked'
         self.report('blocked')
 
+    def agrees_with_anchor(self, measured):
+        wide = self.wide_retry and not self.recovery_attempted
+        return close(self.f_b, measured, .33 if wide else .20, 22 if wide else 10)
+
+    def confirmed(self, msg):
+        # Count only distinct, fresh ICP solutions, never propagated TF samples.
+        ns = stamp_id(msg.header.stamp)
+        if (self.request is None or msg.header.frame_id != 'map' or
+                not self.fresh(ns) or ns <= max(self.confirmed_ns, self.request_ns)):
+            return
+        try:
+            measured = self.f_m @ matrix(msg.pose.position,msg.pose.orientation) @ self.i_b
+        except ValueError:
+            self.fail('Invalid ICP pose')
+            return
+        if self.source is None:
+            if (not self.agrees_with_anchor(measured) or
+                    self.last_match is not None and not close(self.last_match, measured, .05, 4)):
+                self.fail('Inconsistent stationary ICP solutions')
+                return
+            self.last_match = measured
+        self.confirmed_ns = ns
+        self.matches += 1
+        self.tick()
+
     def match(self, msg):
         if not self.try_map or self.request is None:
             return
         if msg.data:
-            self.matches += 1
+            if not self.managed:
+                self.matches += 1
             return
         if self.source == 'localization':
             self.fail('Map tracking lost; no in-motion re-anchoring')
+            if (self.managed and not self.recovery_attempted and self.last_fix is not None
+                    and self.fresh(self.last_fix[0])):
+                self.recovery_attempted = True
+                self.recovery = (time.monotonic(), self.last_fix)
+                self.poses.clear()
         elif self.source is None:
             self.fallback('ICP rejected initial pose')
             self.tick()
@@ -99,7 +138,8 @@ class Selector(Node):
         return -50000000 <= self.get_clock().now().nanoseconds-ns < 350000000
 
     def odom(self,msg):
-        if self.source or msg.header.frame_id != 'odom' or msg.child_frame_id != 'body':
+        if ((self.source and not self.managed) or msg.header.frame_id != 'odom'
+                or msg.child_frame_id != 'body'):
             return
         ns = stamp_id(msg.header.stamp)
         if not self.fresh(ns) or ns <= self.last_stamp:
@@ -111,6 +151,15 @@ class Selector(Node):
         except ValueError:
             self.fail('Invalid initial pose')
             return
+        if self.source:
+            self.poses[ns] = current
+            while len(self.poses) > 64:
+                self.poses.pop(next(iter(self.poses)))
+            if self.last_correction is not None and ns == self.sent:
+                self.remember(self.last_correction, ns)
+            if self.recovery is not None:
+                self.recover_stationary(ns, current)
+            return
         if self.first is None:
             self.first, self.first_stamp = current, ns
         if not close(self.first,current,0.05,4):
@@ -121,13 +170,48 @@ class Selector(Node):
             self.poses.pop(next(iter(self.poses)))
         self.tick()
 
+    def recover_stationary(self, ns, current):
+        # One local attempt after map loss. Never infer a new zone from a stale
+        # anchor. Carrying requires a separate, fresh session at a surveyed pose.
+        start, (last_ns, old_odom, field_base) = self.recovery
+        if (time.monotonic() - start > 3.0 or not close(old_odom, current, .04, 3)
+                or ns-last_ns > (time.monotonic()-start+.35)*1e9
+                or ns-(list(self.poses)[-2] if len(self.poses)>1 else last_ns) > 350000000
+                or any(not close(p, current, .02, 2) for p in self.poses.values())):
+            self.recovery = None
+            self.fail('Local recovery unsafe; reset at surveyed retry zone')
+            return
+        first = next(iter(self.poses))
+        if (len(self.poses) < 5 or ns - first < 600000000 or time.monotonic()-start < .6):
+            return
+        self.f_b = field_base @ np.linalg.inv(old_odom) @ current
+        self.first, self.first_stamp = self.poses[first], first
+        self.source = self.recovery = self.request = self.deadline = None
+        self.pending.clear()
+        self.matches = 0
+        self.last_match = self.last_correction = None
+        self.report('reacquiring')
+        self.tick()
+
+    def remember(self, tf, ns):
+        if self.managed:
+            self.last_correction = tf
+            try:
+                correction = matrix(tf.transform.translation, tf.transform.rotation)
+            except ValueError:
+                self.fail('Invalid correction')
+                return False
+            if ns in self.poses:
+                self.last_fix = ns, self.poses[ns], self.f_m @ correction @ self.poses[ns]
+        return True
+
     def candidate(self,key,msg):
         for t in msg.transforms:
             ns = stamp_id(t.header.stamp)
             if (t.header.frame_id,t.child_frame_id) != ('map','odom') or not self.fresh(ns):
                 continue
             if self.source == key:
-                if ns > self.sent:
+                if ns > self.sent and self.remember(t, ns):
                     self.tx.sendTransform(t)
                     self.sent = ns
             elif not self.source:
@@ -148,6 +232,7 @@ class Selector(Node):
                 req = Relocalize.Request(pcd_path=self.pcd)
                 init = np.linalg.inv(self.f_m) @ self.f_b @ np.linalg.inv(self.i_b)
                 req.x,req.y,req.z,req.roll,req.pitch,req.yaw = xyzrpy(init)
+                self.request_ns = self.get_clock().now().nanoseconds
                 self.request = self.client.call_async(req)
             elif self.request is not None and self.request.done():
                 if self.request.exception() or not self.request.result().success:
@@ -158,8 +243,18 @@ class Selector(Node):
                 return
         if self.try_map and self.matches < 2:
             return
-        key = 'localization' if self.try_map else 'slam'
-        t = self.pending.get(key)
+        if self.mode == 'odom':
+            # Unmapped and loop-free. This transform encodes only the known
+            # physical fixture, so a misplaced robot cannot correct itself.
+            key = 'odom'
+            t = TransformStamped()
+            t.header.frame_id,t.child_frame_id = 'map','odom'
+            t.header.stamp = self.get_clock().now().to_msg()
+            t.header.stamp.sec,t.header.stamp.nanosec = divmod(self.last_stamp,10**9)
+            t.transform.rotation.w = 1.
+        else:
+            key = 'localization' if self.try_map else 'slam'
+            t = self.pending.get(key)
         if not t:
             return
         ns = stamp_id(t.header.stamp)
@@ -171,7 +266,7 @@ class Selector(Node):
             self.fail('Invalid correction')
             return
         if self.try_map:
-            if not close(self.f_b, self.f_m @ mb,0.20,10):
+            if not self.agrees_with_anchor(self.f_m @ mb):
                 self.fallback('ICP disagrees with start')
                 return
             fm = self.f_m
@@ -183,9 +278,11 @@ class Selector(Node):
         v,q = anchor.transform.translation,anchor.transform.rotation
         v.x,v.y,v.z = fm[:3,3].tolist()
         q.x,q.y,q.z,q.w = Rotation.from_matrix(fm[:3,:3]).as_quat().tolist()
-        self.static.sendTransform(anchor)
+        self.static.sendTransform([anchor,t] if key == 'odom' else anchor)
+        self.remember(t, ns)
         self.source,self.sent = key,ns
-        self.tx.sendTransform(t)
+        if key != 'odom':
+            self.tx.sendTransform(t)
         self.report(key)
 
 

@@ -14,11 +14,15 @@ class MapBuilder
 public:
     MapBuilder(Config &config, std::shared_ptr<IESKF> kf);
 
-    void process(SyncPackage &package);
+    bool process(SyncPackage &package);
     BuilderStatus status() { return m_status; }    
     std::shared_ptr<LidarProcessor> lidar_processor(){return m_lidar_processor;}
 
 private:
+    PointVec m_seed_points;
+    double m_seed_start = 0.0;
+    double m_seed_end = 0.0;
+    unsigned m_seed_scans = 0;
     Config m_config;
     BuilderStatus m_status;
     std::shared_ptr<IESKF> m_kf;

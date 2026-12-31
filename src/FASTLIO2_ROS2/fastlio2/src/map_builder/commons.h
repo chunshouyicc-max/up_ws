@@ -34,6 +34,7 @@ struct Config
     double lidar_max_range = 20.0;
     double scan_resolution = 0.15;
     double map_resolution = 0.3;
+    double plane_fit_tolerance = 0.10;  // maximum neighbor-to-plane distance (m)
 
     double cube_len = 300;
     double det_range = 60;
@@ -44,6 +45,7 @@ struct Config
     double nba = 0.0001;
     double nbg = 0.0001;
     int imu_init_num = 20;
+    double initial_map_duration = 0.0;  // seconds of deskewed returns before first registration
     int near_search_num = 5;
     int ieskf_max_iter = 5;
     bool gravity_align = true;

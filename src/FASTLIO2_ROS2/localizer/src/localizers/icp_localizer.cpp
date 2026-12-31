@@ -28,6 +28,13 @@ bool ICPLocalizer::loadMap(const std::string &path)
         pcl::copyPointCloud(*cloud, *m_refine_tgt);
     }
 
+    if (m_config.require_support)
+    {
+        if (m_refine_tgt->size() < 30) return false;
+        m_tree.setInputCloud(m_refine_tgt);
+        m_planes.assign(m_refine_tgt->size(), Plane{});
+        return true;
+    }
     if (m_config.rough_map_resolution > 0)
     {
         m_voxel_filter.setLeafSize(m_config.rough_map_resolution, m_config.rough_map_resolution, m_config.rough_map_resolution);
@@ -53,6 +60,7 @@ void ICPLocalizer::setInput(const CloudType::Ptr &cloud)
         pcl::copyPointCloud(*cloud, *m_refine_inp);
     }
 
+    if (m_config.require_support) return;
     if (m_config.rough_scan_resolution > 0)
     {
         m_voxel_filter.setLeafSize(m_config.rough_scan_resolution, m_config.rough_scan_resolution, m_config.rough_scan_resolution);
@@ -67,20 +75,27 @@ void ICPLocalizer::setInput(const CloudType::Ptr &cloud)
 
 bool ICPLocalizer::align(M4F &guess)
 {
+    if (m_config.require_support) return alignPlanes(guess);
     CloudType::Ptr aligned_cloud(new CloudType);
-    if (m_refine_tgt->size() == 0 || m_rough_tgt->size() == 0)
+    if (m_refine_tgt->empty() || m_rough_tgt->empty() || m_rough_inp->empty() || m_refine_inp->empty() || !guess.allFinite())
         return false;
     m_rough_icp.setMaximumIterations(m_config.rough_max_iteration);
     m_rough_icp.setInputSource(m_rough_inp);
     m_rough_icp.setInputTarget(m_rough_tgt);
     m_rough_icp.align(*aligned_cloud, guess);
-    if (!m_rough_icp.hasConverged() || m_rough_icp.getFitnessScore() > m_config.rough_score_thresh)
+    if (!m_rough_icp.hasConverged() || !m_rough_icp.getFinalTransformation().allFinite())
+        return false;
+    const double rough_score = m_rough_icp.getFitnessScore();
+    if (!std::isfinite(rough_score) || rough_score > m_config.rough_score_thresh)
         return false;
     m_refine_icp.setMaximumIterations(m_config.refine_max_iteration);
     m_refine_icp.setInputSource(m_refine_inp);
     m_refine_icp.setInputTarget(m_refine_tgt);
     m_refine_icp.align(*aligned_cloud, m_rough_icp.getFinalTransformation());
-    if (!m_refine_icp.hasConverged() || m_refine_icp.getFitnessScore() > m_config.refine_score_thresh)
+    if (!m_refine_icp.hasConverged() || !m_refine_icp.getFinalTransformation().allFinite())
+        return false;
+    const double refine_score = m_refine_icp.getFitnessScore();
+    if (!std::isfinite(refine_score) || refine_score > m_config.refine_score_thresh)
         return false;
     guess = m_refine_icp.getFinalTransformation();
     return true;

@@ -7,7 +7,7 @@ import pytest
 import yaml
 from br_bringup.geometry import fit, pose, xyzrpy, main, digest, extrinsics
 
-root = Path(__file__).resolve().parents[1]
+root = Path(__file__).resolve().parents[2]
 
 
 def sample():
