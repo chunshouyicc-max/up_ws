@@ -23,6 +23,9 @@ ROS_DOMAIN_ID=175 BR_TEST_CASE=arena python3 tests/integration/smoke.py
 ./run.sh retry-test
 
 if [[ "${1:-}" == --all ]]; then
+    ROS_DOMAIN_ID=196 OPENBLAS_NUM_THREADS=1 python3 tests/integration/filtered_lio.py
+    ROS_DOMAIN_ID=198 OPENBLAS_NUM_THREADS=1 python3 tests/integration/udp_bridge.py
+    ROS_DOMAIN_ID=199 OPENBLAS_NUM_THREADS=1 python3 tests/integration/w5500_bench.py
     OPENBLAS_NUM_THREADS=1 python3 tests/integration/half_field.py
     OPENBLAS_NUM_THREADS=1 python3 tests/integration/field_run.py
     ROS_DOMAIN_ID=188 OPENBLAS_NUM_THREADS=1 python3 tests/integration/route_ros.py

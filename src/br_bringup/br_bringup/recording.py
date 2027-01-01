@@ -12,6 +12,10 @@ TOPICS = [
     "/tf",
     "/tf_static",
     "/pgo/loop_markers",
+    "/br/mechanism/feedback",
+    "/br/mechanism/status",
+    "/br/mechanism/request_preview",
+    "/br/mechanism/progress",
 ]
 
 

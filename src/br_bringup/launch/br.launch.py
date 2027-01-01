@@ -74,6 +74,13 @@ def start(ctx):
             str(share('realsense2_camera')/'launch/rs_launch.py')),
             launch_arguments={'align_depth.enable':'true',
                                         'pointcloud.enable':'true' if camera else 'false'}.items()))
+    if os.getenv('BR_FILTER_REPLAY')=='1':
+        from br_bringup.mechanism import validate_config
+        mechanism=load(cfg/'mechanism.yaml')
+        validate_config(mechanism)
+        if mode!='mapping' or a['sensor']!='false' or mechanism['sensor_carriage']!='fixed':
+            raise ValueError('仅限固定传感器、离线建图。动态车架只使用独立 TF 观测')
+        samples=samples+[('/livox/lidar','/br/lidar/lio_input')]
     nodes.append(Node(package='fastlio2', executable='lio_node',namespace='fastlio2',
                       additional_env={'OMP_WAIT_POLICY':'PASSIVE'} if ready else {},
                       remappings=tf + samples + isolate('/fastlio2/quality'),

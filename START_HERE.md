@@ -12,6 +12,12 @@
 
 **升级后首次使用**　先停止旧版建图和打点进程，在仓库根目录执行 `./build.sh`，确认 8 个包构建成功，重新开终端。新版扩展了 Waypoint 服务响应，不能混用旧版节点。当前默认是蓝方地面一号启动位；已有 settings.local.sh 会覆盖默认值，请检查其中的 TEAM 和 START。
 
+## 电控与视觉入口
+
+- 电控计划用 **W5500**，当前按 [UDP 方案](docs/USART2.md) 仅本机模拟。执行 `./run.sh mechanism-test`，检查 14 项机构测试及两组 UDP PASS，末尾反馈断流为故障注入。菜单 42～44 见 [机构标定和回放](order.md#mechanism)。空载建图不需要启动它们。
+- [game_1 YOLO](vision/game_1) 已随仓库提供权重。显示用 `./run.sh vision`，ROS 观测用 `./run.sh vision-ros`，二选一。不要同时用多个进程占用 D435。
+- 行程一律参考固件反馈：运输 −201、抓取 −75、前挡块放置 0 mm。它们不是底盘到夹爪的距离。位置未测时保持 [mechanism.yaml](field/mechanism.yaml) 的 calibrated=false。
+
 ## ① 首先检查雷达和保存目录
 
 开三个终端，都先执行 `cd ~/up_ws`。A 留给建图，B 留给打点，C 用于检查。若在同一网络上还有其他队员运行 ROS，建议三个终端使用相同的独立 ROS 域和本机发现范围，见下方。已有自己的 ROS 域时保持一致即可。

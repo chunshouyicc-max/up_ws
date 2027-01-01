@@ -4,7 +4,7 @@
 
 本工程使用 Ubuntu 24.04 和 ROS 2 Jazzy。BR 从固定启动位出发，通过 MID-360 建图、定位、在 field 下规划同层路线，并计算麦轮三轴速度。默认只预览。D435 天空方块识别可独立显示或发布 ROS 2 观测。比赛决策、机构动作和行走尚未完成实车闭环验收。
 
-**[现场操作与全部菜单](order.md) · [测试索引](tests/README.md) · [USART2 固件接口](docs/USART2.md) · [工程选型和回环约束](docs/engineering.md)**
+**[现场操作与全部菜单](order.md) · [测试索引](tests/README.md) · [W5500 UDP 草案及旧串口接口](docs/USART2.md) · [工程选型和回环约束](docs/engineering.md)**
 
 ## 蓝方分层导航预览
 
@@ -28,7 +28,7 @@
 | 暂停和搬运重试 | [无动力演练](docs/retry.md) · `./run.sh retry-test` | 旧目标失效，新会话验证定位。宽范围重定位只用于有图演练 |
 | BR 自主判断 | [任务状态机](docs/BR比赛任务状态机.md) · [双机战术](docs/ROBOCON2027_双机对抗战术.md) · [整场策略](docs/BR整场对抗策略.md) | [12 个脚本场景](docs/BR对抗仿真结果.md) 与 [决策仿真](docs/BR自主决策仿真.md)，不驱动机构 |
 | 180 秒动态对抗 | [配对实验](docs/duel/README.md) · [复盘文件](docs/duel/replay.html) | 下载 HTML 到本地打开。统计只解释仿真模型内表现 |
-| 下位机 | [USART2](docs/USART2.md) · `./run.sh link` | 普通预览与串口隔离。固件组完成接管和停车验收后才可做动力联调 |
+| 下位机 | [W5500 UDP](docs/USART2.md) · `./run.sh mechanism-test` | 普通预览与串口隔离。固件组完成接管和停车验收后才可做动力联调 |
 | 天空方块 | [game_1 YOLO](vision/game_1) · `./run.sh vision` · `./run.sh vision-ros` | ONNX CPU 分割、RGB-D 平面初始化和可见面 ICP。默认输出相机坐标，标定后增加底盘系位姿，未自动控制抓取 |
 
 ## D435 车载标定

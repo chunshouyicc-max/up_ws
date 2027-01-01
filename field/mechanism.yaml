@@ -1,0 +1,44 @@
+# BR3.0 STEP export pose, metres, axes in nominal base_link. Nulls require measurements.
+calibrated: false
+sensor_carriage: null  # fixed or lifted
+wheelbase: 0.340
+track: 0.408
+chassis_travel: 0.314
+placement_chassis: 0.260
+lift_travel: 0.29470
+extension_range: [-0.206, 0]  # nominal rear stop; 209 mm is a homing guard only
+carry_extension: -0.201
+pick_extension: -0.075
+place_extension: 0.0
+extension_tol: 0.002
+lift_top_to_low_rad: 18.51617194
+lift_m_per_rev: 0.100
+place_drop: 0.07762
+gap_range: [0.140, 0.280]
+wrist_motor_horizontal: -0.255034
+wrist_ratio: -1.25
+sky_side: 0.200
+# STEP supplies relative geometry only. Axis travel uses MCU feedback.
+# Measure wrist shaft in chassis coordinates with sky lift at software low.
+# Ordered rows for carry, pickup and forward stop. No CAD slider position.
+wrist_at_low: null
+flip_cad: [0.04307, 0, 0.21982]
+rear_plate_cad: [-0.34352, 0.20241, 0.40906]
+rear_plate_size: [0.1096, 0.003, 0.1899]
+jaw_size: [0.102, 0.060, 0.267]
+jaw_center_cad: [0.0159, 0.18323, 0.1135]
+# Order: wrist joint angle, jaw gap, rear gap for measured linkage reference
+link_reference: null
+flip_sign: null
+sky_center_from_flip: null
+rear_payload_centers: null # two xyz centres relative to rear frame
+earth_size: null
+fixed_boxes: [] # list of [centre xyz, full size xyz] relative to chassis
+padding: null
+max_skew: null
+prepare_seconds: null
+transport_vmax: null
+transport_wmax: null
+settled_speed: null
+settled_wz: null
+headroom_required: null

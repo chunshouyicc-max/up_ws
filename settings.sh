@@ -10,3 +10,6 @@ ICP_TIMEOUT=5.0     # s
 MAX_ERROR=0.03      # m，场地标定拟合和独立检查各自最大残差
 PAYLOAD=empty       # empty / earth 后双大地 / sky 前单天空，预览限速
 BR_COLOR_CALIB=""   # 实测验收后在 settings.local.sh 指向 calibration/<批次>/result.json
+# W5500 UDP localhost bench only. Set synchronized boot epoch in settings.local.sh.
+BR_UDP_LOCAL=17240
+BR_UDP_BOARD=17241

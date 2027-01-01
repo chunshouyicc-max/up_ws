@@ -1,5 +1,7 @@
 # BR 上位机实车测试手册
 
+[W5500 UDP 与机构测试](#mechanism) · 电控选型已改为 W5500。原 USART2 仅为历史台架入口，不能用于当前板端行走。
+
 [打印标定板](vision/BR-Charuco-A4.pdf) · [外参与精度验证](#calibration) · [视觉部署](#vision) · [回归检查](#build) · [串口协议](docs/USART2.md) · [暂停与重试](docs/retry.md) · [对抗复盘](docs/duel/README.md)
 
 **默认仅预览。** 菜单 2 发布到 `/br/preview/cmd_vel`，现场首测由遥控手操车。菜单 21 和 22 是独立的串口路径，固件和急停未验收前不要启用行走。重试与对抗演练不接电机。视觉仅输出相机观测。未提供经实车验收的防跌落保护。
@@ -61,6 +63,10 @@
 | 38 | `./run.sh approve-routes` | 按边核验 |
 | 39 | `./run.sh route-nav 4` | 空载预览到 4，交互方式可另选编号 |
 | 40 | `./run.sh route-sim` | 无硬件仿真与轨迹图 |
+| 41 | `./run.sh mechanism-test` | UDP + 多轴仿真 |
+| 42 | `./run.sh mechanism-shadow` | 独立机构 TF 与点云过滤观测 |
+| 43 | `./run.sh udp-bench` | 仅回环地址的 W5500 模拟桥 |
+| 44 | `./run.sh filtered-replay` | 固定传感器过滤回放建图 |
 
 下文的终端 A 运行主进程，终端 B 操作菜单，终端 C 检查数据，终端 D 监听到点反馈。路线中的点名用代码字体标出。需要同时观察多个话题时再开终端。运行原生 ROS 命令的终端先执行 `source env.sh`。持续输出的命令用 Ctrl+C 结束后再执行下一条，别误关 A。
 
@@ -738,6 +744,62 @@ ros2 topic echo /br/vision/game1_base --once
 3. total 为收到的不同帧数，valid 为恰有一个位姿的帧数。空解和多解计入总数，不混入误差统计。fresh_yolo 单列非复用 YOLO 掩码帧数。bias_mm 为预测减实测的均值，std_mm 为逐轴静止抖动，mean_xy_mm 为平均平面距离，p95_xy_mm 与 p95_abs_z_mm 表示 95 分位平面误差和绝对高度误差。60 帧含相关观测，不能当作 60 次独立摆放。
 4. 建议每点有效率 ≥95%、平均平面误差 ≤5 mm、平面和高度 P95 各 ≤10 mm、逐轴标准差 ≤3 mm。fresh_yolo 为零时需重新采样。以上是抓取前的试验目标，工具仅打印统计，最终按夹爪实际容差验收。板位通过而方块偏差大时，另查深度尺度、RGB-D 对齐、遮挡、目标尺寸和分割偏移，不能直接修改安装外参抵消。
 5. 姿态另用已知方向的夹具验证。红色面朝上时，输出矩阵第三列应朝上；用量角工装旋转并比较可辨别方向，直立时按 90° 等价方向取最小偏差，方向无效的样本单独计数。此阶段不向底盘或夹爪发命令。
+
+<a id="mechanism"></a>
+## 11. W5500、前后夹爪和自身点云（离线验证）
+
+**电控接口以 [UDP 草案](docs/USART2.md) 为准。** 主分支尚未提供 W5500 固件。41～44 不连接物理板，不用菜单 20～22 代替网口。现有正常建图、点位、串口及导航入口保持原行为。首次实车建图保持空载、升降固定和夹爪收拢，不能用模拟参数放行。
+
+### 11.1 先跑无动力测试
+
+```bash
+cd ~/up_ws
+./run.sh mechanism-test
+./verify.sh --all
+```
+
+41 使用本机隔离 ROS 域 199，整套回归还使用 196、198，确保无其他发布者。成功应看到机构单元测试、UDP node 和 105 UDP/ROS cycles 三项通过。末尾主动切断反馈，出现“反馈断流”接着打印 PASS 是预期行为。完整回归另检查过滤后的点云进入实际 FAST-LIO2 节点。联调由 PC 模拟 MCU；未测实际 SPI 带宽、板端时钟漂移、刹车和夹持力。
+
+### 11.2 先读电控反馈，再标定实体
+
+使用 [mechanism.yaml](field/mechanism.yaml)，位置米、角度弧度。保留原文件备份。BR3.0.STEP 的伸缩和升降滑车位置不当作回零姿态。以最新固件寻前挡块后的 position_mm 和低位反馈为准，先确认实车烧录版本与配置一致。测量必须在机构可靠支撑、禁止意外动作时进行。不要为量尺寸强迫未核验的组合姿态。
+
+| 测量 | 填入内容 |
+|---|---|
+| 运输 −201、拾取 −75、前挡块 0 mm | 在同一升降参考高度，分别量腕轴中心相对车架的 XYZ，按顺序填 wrist_at_low 三行。实际无法降至低位时，保持相同姿态，按已标定的升降量折回低位。程序分段插值，不外推 |
+| 腕部与翻转 | 沿从动轴测方向，link_reference 依次为图中连杆参考姿态的实际腕角、前夹口间距、后夹口间距。实车复核 flip_cad 和 flip_sign。测带载方块中心相对翻转轴的 sky_center_from_flip，尤其是重力下垂 |
+| 后夹爪 | 实测两板中心、对称性、开口和运输姿态。rear_payload_centers 为相对 rear 原点的两个三维偏移，earth_size 为单块尺寸。若为不对称独立气缸、后爪有额外升降或转动，现有对称开口模型不能直接启用 |
+| 传感器安装 | 比较底盘四角升高前后雷达、相机离地变化。都相对轮组固定填 fixed，都随车架填 lifted。两个传感器不同步时保持禁用。四角次序为左前、右前、左后、右后 |
+| 固定回波 | fixed_boxes 每项为 [中心 XYZ, 实体全尺寸 XYZ]，主车架坐标。padding 为每侧实测残差余量，单位米，最大 0.025。禁止整片屏蔽夹爪工作区 |
+| 联锁 | max_skew 为四角最大高差，prepare_seconds 为带载预抬升实测耗时加裕量，transport_vmax、transport_wmax 为预抬升最大平移和角速度，settled_speed、settled_wz 为实测停稳阈值，headroom_required 为需要的地面至上方净高 |
+
+CAD 提供的轮距、轴距、腕轴至翻转轴矢量、左右夹板简化包围盒仅作初始模型。图中后夹板最远约在底盘后方 398 mm，原空载 350 mm 示例可能不够。检查所有运输及伸出姿态的实际碰撞范围，不能因自身点被过滤就缩小安全外廓。重新实测 robot.yaml 的 footprints，现有跨层路线入口仅验收 0.70 m 方形空载模型，尺寸不符时不能套用。
+
+ROS 观测节点只在所有必测值已填、机械组核验后把 calibrated 设为 true。禁止从 tests/integration/w5500_bench.py 抄模拟值当实车标定。实际位姿相对基准不明时保持 false。
+
+### 11.3 数据流与动作许可
+
+- 菜单 42 `./run.sh mechanism-shadow` 订阅 /br/mechanism/feedback（String JSON，stamp 为 ROS 秒，q 顺序见 0x25，换算为米和弧度，另有 load、flags、ack）。输出独立 br_model/base_link 下的车架、前后夹爪、翻转轴、物体与传感器 TF；彩色外参需另配 BR_COLOR_CALIB。/br/mechanism/status 输出实时模型外廓 [前,后,左,右]。这些 TF 不覆盖正式 SLAM 变换，也不自动改变正式规划器的静态外廓。
+- /br/mechanism/progress 是需要任务调度提供的 String JSON，含 stamp、velocity 三轴实测速度、eta 剩余秒、flat 水平段、clear 运动及扫掠空间已确认、headroom 净高、arrived 已到点、aligned 塔顶对准。四个许可字段必须为布尔值。真实任务调度尚未自动提供全部许可，不得写死 true。无完整许可不会执行放置。
+- /br/mechanism/request_preview 输出 CARRY → PREPARE → READY → PLACE → DONE 或 ABORT。预抬升仅允许天空 Z，保持 −201 mm 回缩和夹持，禁用坡道、爬楼和整车抬升。到点、对准、反馈停稳连续至少 0.2 s 才请求 PLACE。当前固件 Sky_Place_Start 会连带车架升高和松爪，不能直接映射为 PREPARE。断流、接管、故障触发中止，须排查后重新开始一轮。
+- 菜单 43 `./run.sh udp-bench` 仅用于配套模拟器。settings.local.sh 填模拟板的 BR_MCU_EPOCH（tick 零对应 Unix 秒），可覆盖两个端口。42、43 与模拟器使用同一独立域。未收到 ACK、速度和许可只请求失能。日常优先用 41 自动创建临时配置和仿真数据。
+
+### 11.4 仅在有同步关节反馈的数据包中测试自身过滤
+
+先用 `ros2 bag info 录制目录` 确认 /livox/lidar、/livox/imu、/br/mechanism/feedback 均有消息。旧包没有机构反馈时不能补造。菜单 35、36 已加入机构话题，有真实发布器才会录到。三个终端先执行 `cd ~/up_ws`、`source env.sh`、`export ROS_DOMAIN_ID=197 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`，不要连接实车或同时运行其他驱动。
+
+```bash
+# A 观测器
+BR_REPLAY_CLOCK=1 ./run.sh mechanism-shadow
+# B 仅 fixed，通过校验后启动独立过滤建图，不开驱动
+./run.sh filtered-replay
+# C 从实际目录回放，排除旧 TF 和旧里程计
+ros2 bag play 录制目录 --clock 100 --topics /livox/lidar /livox/imu /br/mechanism/feedback
+```
+
+检查 /br/lidar/self、/br/lidar/filtered、/br/lidar/uncertain（均为 Livox CustomMsg）。按点的 offset_time 分成 5 ms 组，插值关节反馈并检查有向包围盒。切换载荷、帧内反馈间隔超过 45 ms、无反馈覆盖等情况整帧交给 uncertain，不给定位续用过期模型。/br/lidar/lio_input 保留原下标和时间，将自身点 tag 标为 0x30，现有 LIO、独立高度和导航稠密分支均会跳过。遮挡后方仍然未知。禁止以删除后的空白推断可以通行。
+
+44 只用于检查固定传感器下 FAST-LIO2 的输入和输出，不自动保存地图、执行行走或控制夹爪。动态车架模式目前只在 br_model TF 和点云模型中计算，不支持替代正式定位的动态轮组外参。历史回放时注意 ROS 时钟和原系统时间差，不用该入口重新打点。建议检查同一原始帧中邻近真实障碍物是否仍保留、对比空载和带载的位姿漂移及延迟。
 
 <a id="build"></a>
 ## 附录 A　构建与离线检查
