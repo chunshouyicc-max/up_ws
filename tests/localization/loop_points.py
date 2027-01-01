@@ -83,6 +83,8 @@ try:
     assert first.success and first.keys[0] == 11 and first.scans[0] >= 4
     assert not mark_request('replace','absent').success
     status = mark_request('status','')
+    geometry = mark_request('geometry','')
+    assert len(geometry.trajectory)==12*16 and 0<len(geometry.map_xyz)<=180000
     assert status.key_count == 12 and not status.stationary_error
     assert len(status.current_pose) == 16 and status.loop_count == 0
     send(pos+[.16,0.,0.],0)
@@ -118,6 +120,9 @@ try:
         assert set(data['points']) == {'B','legacy'}
         b=data['points']['B']
         details=mark_request('list','')
+        snap=mark_request('geometry','')
+        assert snap.loop_count == 1 and len(snap.map_xyz)>0
+        assert snap.trajectory[11*16:12*16] != geometry.trajectory[11*16:12*16]
         idx=list(details.names).index('B')
         assert details.loop_count == 1 and details.scans[idx] == b['scans']
         np.testing.assert_allclose(np.array(details.poses).reshape(-1,4,4)[idx], b['map_from_base'])

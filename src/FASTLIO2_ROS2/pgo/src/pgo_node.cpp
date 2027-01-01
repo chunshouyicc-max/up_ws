@@ -59,7 +59,7 @@ public:
             waypoint_service_ = create_service<interface::srv::Waypoint>("/pgo/waypoint",
                 [this](std::shared_ptr<interface::srv::Waypoint::Request> req,
                        std::shared_ptr<interface::srv::Waypoint::Response> res) {
-                    if (req->action == "list" || req->action == "status") res->success = true;
+                    if (req->action == "list" || req->action == "status" || req->action == "geometry") res->success = true;
                     else if (req->action == "delete") res->success = marks_.erase(req->name) == 1;
                     else if (req->action == "record" || req->action == "replace")
                     {
@@ -68,7 +68,7 @@ public:
                         res->success = res->message.empty();
                     }
                     if (res->message.empty()) res->message = res->success ? "OK" : "Invalid request or unknown point";
-                    snapshot(*res, req->action != "status");
+                    snapshot(*res, req->action != "status", req->action == "geometry");
                 });
             record_sub_ = create_subscription<std_msgs::msg::String>("/record_point", 10,
                 [this](std_msgs::msg::String::SharedPtr msg) { record(msg->data); });
@@ -310,7 +310,7 @@ public:
         return {};
     }
 
-    void snapshot(interface::srv::Waypoint::Response &out, bool details)
+    void snapshot(interface::srv::Waypoint::Response &out, bool details, bool geometry)
     {
         const auto &keys = m_pgo->keyPoses();
         out.frame = m_node_config.map_frame;
@@ -328,6 +328,27 @@ public:
             out.latest_stamp = latest_.second;
             append(out.current_pose, transform(m_pgo->offsetR(),m_pgo->offsetT()) *
                    transform(latest_.r,latest_.t) * body_from_base_);
+        }
+        // Same single-threaded snapshot as the marks. Reproject old scans after
+        // graph corrections; never export a mixture of old and new map poses.
+        if (geometry && !keys.empty())
+        {
+            constexpr size_t budget = 60000;
+            const size_t quota = std::max<size_t>(1, budget / keys.size());
+            out.map_xyz.reserve(3 * budget);
+            for (const auto &k : keys)
+            {
+                append(out.trajectory, transform(k.r_global,k.t_global) * body_from_base_);
+                const auto &cloud = *k.body_cloud;
+                const size_t take = std::min(quota, cloud.size());
+                for (size_t j = 0; j < take && out.map_xyz.size() < 3 * budget; ++j)
+                {
+                    const auto &p = cloud[j * cloud.size() / take];
+                    const V3D v = k.r_global * V3D(p.x,p.y,p.z) + k.t_global;
+                    if (v.allFinite())
+                        for (int axis=0; axis<3; ++axis) out.map_xyz.push_back(v[axis]);
+                }
+            }
         }
         for (const auto &[name, mark] : marks_)
         {

@@ -23,6 +23,7 @@ ROS_DOMAIN_ID=175 BR_TEST_CASE=arena python3 tests/integration/smoke.py
 ./run.sh retry-test
 
 if [[ "${1:-}" == --all ]]; then
+    OPENBLAS_NUM_THREADS=1 python3 tests/integration/half_field.py
     OPENBLAS_NUM_THREADS=1 python3 tests/integration/field_run.py
     ROS_DOMAIN_ID=188 OPENBLAS_NUM_THREADS=1 python3 tests/integration/route_ros.py
     ./run.sh vision-model

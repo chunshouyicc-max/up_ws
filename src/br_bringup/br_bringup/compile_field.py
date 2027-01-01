@@ -72,7 +72,8 @@ def compile_site(root, site, team, limit, manual=False):
         )
         fm = pose(calibration["field_from_map"])
     else:
-        fm, calibration = tr.align(cloud, marks, model, team, prior, limit)
+        from .half_field import automatic
+        fm, calibration = automatic(cloud, marks, raw, keys, model, team, prior, limit)
     calibration["map_sha256"] = inputs[str((folder / "map.pcd").relative_to(root))]
     cloud = cloud @ fm[:3, :3].T + fm[:3, 3]
     trace = (fm @ keys)[:, :3, 3]

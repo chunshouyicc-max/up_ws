@@ -1,7 +1,10 @@
 """Mapping-only UI. All live numbers come from the same serialized PGO snapshot."""
 from contextlib import contextmanager
 import select
+import os
+from pathlib import Path
 import sys
+import subprocess
 
 import numpy as np
 
@@ -76,10 +79,58 @@ def connection():
         rclpy.try_shutdown()
 
 
+class LiveField:
+    """Display-only estimates. Never publish competing field TF."""
+    def __init__(self):
+        from .half_field import read
+        cfg = Path(os.environ['UP_WS'])/'field'
+        self.team = os.environ['BR_TEAM']
+        self.name = self.team+'_ground1'
+        self.prior = (read(cfg/'start_poses.yaml') or {}).get(self.name)
+        self.model = read(cfg/'arena_v4.yaml')
+        self.limit = float(os.environ['BR_MAX_ERROR'])
+        self.signature = None
+        self.transform = None
+
+    def update(self, request, state):
+        from .half_field import seed, estimate
+        if self.prior is None:
+            return 'FIELD 无启动先验，半场需先用 field-menu 9 实测录入'
+        if not state.key_count:
+            return 'FIELD WAIT 等待关键帧'
+        # Include mark timestamps: re-recording 1/2/3 can change the result
+        # without creating another keyframe.
+        signature = (state.key_count,state.loop_count,tuple(state.names),tuple(state.stamps))
+        if signature != self.signature:
+            snap = request('geometry')
+            trajectory = np.asarray(snap.trajectory).reshape(-1,4,4)
+            if not len(trajectory):
+                return 'FIELD WAIT'
+            marks = dict(zip(snap.names,np.asarray(snap.poses).reshape(-1,4,4)))
+            self.transform = None
+            try:
+                initial = seed(marks.get(self.name, trajectory[0]),self.prior)
+                self.transform = initial
+                self.transform, report = estimate(
+                    np.asarray(snap.map_xyz).reshape(-1,3), marks, dict(zip(snap.names,snap.keys)),
+                    trajectory, self.model, self.team, self.prior, self.limit)
+                self.label = '候选通过 '+''.join(report['faces_rms_m'])+' RMS最大 %.1fmm'%(1000*report['fit_max_m'])
+            except ValueError as exc:
+                self.label = '仅先验 '+str(exc)
+            self.signature = signature
+        text = 'FIELD '+self.label
+        if self.transform is not None and len(state.current_pose):
+            fb = self.transform @ np.asarray(state.current_pose).reshape(4,4)
+            text += '\n估计 '+pose_line(fb.ravel())
+        return text
+
+
 def monitor():
     with connection() as request:
+        field = LiveField()
         while True:
-            text = summary(request('status'))
+            state = request('list')
+            text = summary(state)+'\n'+field.update(request,state)
             print(('\033[2J\033[H' if sys.stdout.isatty() else '') + text +
                   '\n回车退出监看，不结束建图', flush=True)
             if select.select([sys.stdin], [], [], .5)[0]:
@@ -87,13 +138,15 @@ def monitor():
                 return
 
 
-def screen(slots, result, notice):
+def screen(slots, result, notice, field_text=None):
     names = set(result.names) if result is not None else set()
     count = sum(key in names for key,_ in slots[:12])
     rows = [f'BR 停车位  {slots[0][0]}   主任务 {count}/12  另有可选 13' if result is not None
             else 'BR 停车位  未连接，记录状态未知']
     if result is not None:
         rows.append(summary(result))
+        if field_text:
+            rows.append(field_text)
     for i,(name,title) in enumerate(slots,1):
         state = ('已记录' if name in names else '未记录') if result is not None else '未知'
         rows.append(f'{i:2}. [{state}] {name:<16} {title}')
@@ -112,8 +165,13 @@ def action(cmd, slots, request, save):
     if cmd == 'S':
         if not request('status').key_count:
             return '还没有关键帧，未保存'
-        save()
-        return '保存成功，请核对 waypoints.yaml 后再停止建图'
+        try:
+            save()
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode == 3:
+                return '地图已保存，自动标定未通过，使用 field-menu 手动核验'
+            raise
+        return '地图及 field 保存成功，请核对 waypoints.yaml 后再停止建图'
     number = input('任务编号（0 取消）> ').strip() if cmd in ('R','D') else cmd
     if number == '0':
         return '已取消'
@@ -139,15 +197,15 @@ def action(cmd, slots, request, save):
 
 
 def dashboard(team, save):
-    import subprocess
     slots = tasks(team)
     tty = sys.stdin.isatty() and sys.stdout.isatty()
     with connection() as request:
+        field = LiveField()
         notice = ''
         while True:
             try:
-                state = request('status')
-                text = screen(slots, state, notice)
+                state = request('list')
+                text = screen(slots, state, notice, field.update(request,state))
             except ValueError as exc:
                 text = screen(slots, None, str(exc))
             print(('\033[2J\033[H' if tty else '') + text, end='\n选择 > ', flush=True)

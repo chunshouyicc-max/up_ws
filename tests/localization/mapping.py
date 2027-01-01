@@ -39,7 +39,9 @@ points[15].tag = 0x30
 packet=CustomMsg(points=points,point_num=len(points))
 acc=Imu()
 acc.linear_acceleration.z=1.
-bag_root=tempfile.TemporaryDirectory()
+bag_cache = Path(os.environ['UP_WS'])/'log'/'bag-tests'
+bag_cache.mkdir(parents=True, exist_ok=True)
+bag_root = tempfile.TemporaryDirectory(dir=bag_cache)
 root=Path(bag_root.name)
 shutil.copytree(Path(os.environ['UP_WS'])/'field',root/'field')
 proc=subprocess.Popen(['ros2','launch','br_bringup','br.launch.py','mode:=mapping'],start_new_session=True, env=dict(os.environ,UP_WS=str(root),BR_RECORD_MAP='1'))

@@ -17,3 +17,6 @@ uint64[] keys
 uint32[] scans
 float64[] stamps
 float64[] poses
+# geometry only: optimized map <- base matrices and bounded XYZ sample in map.
+float64[] trajectory
+float32[] map_xyz
