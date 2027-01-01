@@ -36,7 +36,16 @@ def test_pose_chain():
     fb = pose([-2,2,.6,0,0,1.57])
     mi = np.linalg.inv(fm) @ fb @ np.linalg.inv(ib)
     np.testing.assert_allclose(fm@pose(xyzrpy(mi))@ib,fb,atol=1e-8)
-    np.testing.assert_allclose((np.linalg.inv(ib)@il)[:3,3],[.35,0,.7],atol=1e-8)
+    # Reconstruct the sensor origin from the STEP mount, independent of YAML.
+    angle = np.deg2rad(15.)
+    c, s = np.cos(angle), np.sin(angle)
+    centre_y = np.mean([-139.29414838,-139.29414838,-149.21501888,-143.73328332])
+    origin = np.array([-159.730064,402.798568,.78408982]) + (47.-25.9171)*np.array([-s,c,0])
+    dx,dy,dz = origin - np.array([(-175+165)/2,centre_y-127/2,0])
+    bl = np.linalg.inv(ib)@il
+    np.testing.assert_allclose(bl[:3,3],np.array([-dx,dz,dy])/1000,atol=5e-7,rtol=0)
+    np.testing.assert_allclose(bl[:3,:3],[[c,0,s],[0,1,0],[-s,0,c]],atol=1e-10)
+    np.testing.assert_allclose(bl@np.linalg.inv(bl),np.eye(4),atol=1e-10)
 
 
 def test_bad_alignment(tmp_path,monkeypatch):
