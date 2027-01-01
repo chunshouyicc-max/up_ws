@@ -39,7 +39,8 @@ def test_pose_chain():
     # Reconstruct the sensor origin from the STEP mount, independent of YAML.
     angle = np.deg2rad(15.)
     c, s = np.cos(angle), np.sin(angle)
-    centre_y = np.mean([-139.29414838,-139.29414838,-149.21501888,-143.73328332])
+    front_left, rear_right = -139.294148384984, -139.294148384995
+    centre_y = (front_left + rear_right) / 2
     origin = np.array([-159.730064,402.798568,.78408982]) + (47.-25.9171)*np.array([-s,c,0])
     dx,dy,dz = origin - np.array([(-175+165)/2,centre_y-127/2,0])
     bl = np.linalg.inv(ib)@il

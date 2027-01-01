@@ -1,7 +1,7 @@
 # BR3.0: base_link at wheel rectangle centre projected to level ground.
 # +X front (sky), +Y left, +Z up. Metres, fixed-axis xyz RPY radians.
-# CAD nominal only: check normal lift height before use. See docs/BR3_extrinsics.md.
-base_from_lidar: [0.160187, 0.000784, 0.629547, 0.0, 0.2617993877991494, 0.0]
+# Ground datum from front-left and rear-right axles, level chassis assumed: check normal lift height before use. See docs/BR3_extrinsics.md.
+base_from_lidar: [0.160187, 0.000784, 0.625957, 0.0, 0.2617993877991494, 0.0]
 
 # 未实测示例。base_link 到操作中心的纵向距离取正，横向左正，单位 m。
 tools:

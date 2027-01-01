@@ -69,8 +69,8 @@ def inspect(root, site, team, start, payload, max_error):
         m=pose(robot['base_from_lidar'])
         if np.allclose(m,pose([.35,0,.7,0,np.pi/12,0])):
             raise ValueError('仍是示例值，激光测量原点在前上边界，核对整机收拢尺寸')
-        if np.allclose(m,pose([.160187,.000784,.629547,0,np.pi/12,0])):
-            return 'BR3.0 CAD 名义外参，需在行驶高度复核雷达原点离地高度和地平面'
+        if np.allclose(m,pose([.160187,.000784,.625957,0,np.pi/12,0])):
+            return 'BR3.0 左前、右后轮轴基准外参，需在行驶高度复核雷达原点离地高度和地平面'
         return '格式正确，仍需平面和现场独立复测'
     check('雷达外参',laser)
 
