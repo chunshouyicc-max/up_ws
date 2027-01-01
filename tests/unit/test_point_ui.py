@@ -10,7 +10,7 @@ from br_bringup.survey import transform, operation_table
 
 
 NAMES = ('blue_ground1 G_ramp_in L1_ramp_out L1_private_N L1_private_S '
-         'L1_public_N L1_public_S L2_NW_work L2_NE_work L2_SW_work L2_SE_work blue_l1').split()
+         'L1_public_N L1_public_S L2_NW_work L2_NE_work L2_SW_work L2_SE_work blue_l1 L1_climb_in').split()
 
 
 @pytest.mark.parametrize('number,name', enumerate(NAMES, 1))
@@ -26,7 +26,7 @@ def test_commands(monkeypatch):
                                                poses=np.eye(4).flatten()))
     save = Mock()
     slots = ui.tasks()
-    for key in ('13','Via_01','-1','1.0'):
+    for key in ('14','Via_01','-1','1.0'):
         ui.action(key, slots, client, save)
     client.assert_not_called()
     ui.action('S', slots, client, save)

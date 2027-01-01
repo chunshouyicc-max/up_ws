@@ -22,6 +22,7 @@ def tasks(team='blue'):
         ('L2_SW_work', 'L2 西南塔'),
         ('L2_SE_work', 'L2 东南塔'),
         (team+'_l1', 'L1 启动重试'),
+        ('L1_climb_in', 'L1 爬楼准备（可选）'),
     ]
 
 
@@ -88,8 +89,8 @@ def monitor():
 
 def screen(slots, result, notice):
     names = set(result.names) if result is not None else set()
-    count = sum(key in names for key,_ in slots)
-    rows = [f'BR 停车位  {slots[0][0]}   已记录 {count}/12' if result is not None
+    count = sum(key in names for key,_ in slots[:12])
+    rows = [f'BR 停车位  {slots[0][0]}   主任务 {count}/12  另有可选 13' if result is not None
             else 'BR 停车位  未连接，记录状态未知']
     if result is not None:
         rows.append(summary(result))
@@ -117,7 +118,7 @@ def action(cmd, slots, request, save):
     if number == '0':
         return '已取消'
     if number not in {str(i) for i in range(1, len(slots)+1)}:
-        return '请输入 1～12 或 R / D / L / S / 0'
+        return '请输入 1～13 或 R / D / L / S / 0'
     name = slots[int(number)-1][0]
     operation = {'R':'replace','D':'delete'}.get(cmd,'record')
     if operation != 'record':

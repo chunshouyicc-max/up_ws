@@ -28,3 +28,4 @@ __pycache__/
 /vision/game_1/build/
 !/vision/game_1/models/yolo11n_seg_train2_last.onnx
 /calibration/
+/bags/

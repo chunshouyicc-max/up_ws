@@ -1,5 +1,7 @@
 """Stationary synthetic MID-360 messages, no hardware."""
 import os
+import shutil
+import yaml
 import time
 import rclpy
 import signal
@@ -37,9 +39,16 @@ points[15].tag = 0x30
 packet=CustomMsg(points=points,point_num=len(points))
 acc=Imu()
 acc.linear_acceleration.z=1.
-proc=subprocess.Popen(['ros2','launch','br_bringup','br.launch.py','mode:=mapping'],start_new_session=True)
+bag_root=tempfile.TemporaryDirectory()
+root=Path(bag_root.name)
+shutil.copytree(Path(os.environ['UP_WS'])/'field',root/'field')
+proc=subprocess.Popen(['ros2','launch','br_bringup','br.launch.py','mode:=mapping'],start_new_session=True, env=dict(os.environ,UP_WS=str(root),BR_RECORD_MAP='1'))
 try:
     assert save.wait_for_service(timeout_sec=12)
+    deadline=time.monotonic()+10
+    while min(lidar.get_subscription_count(),imu.get_subscription_count())<2:
+        assert time.monotonic()<deadline, 'bag recorder or LIO missing'
+        rclpy.spin_once(node,timeout_sec=.05)
     start=node.get_clock().now().nanoseconds
     for i in range(400):
         stamp=rclpy.time.Time(nanoseconds=start+i*5000000).to_msg()
@@ -78,3 +87,11 @@ finally:
         os.killpg(proc.pid,signal.SIGTERM)
     node.destroy_node()
     rclpy.try_shutdown()
+
+meta,=root.glob('bags/school/*/metadata.yaml')
+info=yaml.safe_load(meta.read_text())['rosbag2_bagfile_information']
+counts={i['topic_metadata']['name']:i['message_count'] for i in info['topics_with_message_count']}
+assert info['storage_identifier']=='mcap'
+assert all(counts.get(t,0)>0 for t in ['/livox/lidar','/livox/imu','/fastlio2/lio_odom','/tf','/tf_static']),counts
+print('PASS MCAP bag finalized',counts)
+bag_root.cleanup()

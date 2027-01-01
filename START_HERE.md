@@ -44,7 +44,7 @@ cat field/robot.yaml
 A 执行并保持静止数秒。**保存核验完成前不要结束 A。**
 
 ```bash
-./run.sh map
+./run.sh map-bag
 ```
 
 C 逐条执行。持续显示时观察数秒，用 Ctrl+C 结束当前检查。
@@ -56,6 +56,8 @@ ros2 topic hz /fastlio2/lio_odom
 ros2 run tf2_ros tf2_echo map base_link
 ros2 service list | grep -E '^/pgo/(waypoint|save_maps)$'
 ```
+
+菜单 35 同时建图和录包。确认 rosbag2_recorder 已订阅 /livox/lidar 和 /livox/imu 后再开车。若仅想建图可改用菜单 1，勿重复启动。
 
 点云约 10 Hz、IMU 约 200 Hz。里程计和 TF 时间持续更新，静止无明显漂移，两个服务都存在后再开车。建图时 TF 到 map 为止，没有 field 属正常。可用 `rviz2` 查看，Fixed Frame 选 map，添加 PointCloud2 的 /fastlio2/world_cloud 和 MarkerArray 的 /pgo/loop_markers。无数据、重影或持续初始化失败见 [传感器验收](order.md#mapping)。
 
@@ -83,6 +85,7 @@ ros2 service list | grep -E '^/pgo/(waypoint|save_maps)$'
 | 10 | L2_SW_work | L2 左下塔停车位 |
 | 11 | L2_SE_work | L2 右下塔停车位 |
 | 12 | blue_l1 | 蓝方 L1 启动重试位 |
+| 13 | L1_climb_in | 可选，L1 对正台阶、尚未启动爬楼机构时 |
 
 **每项只输编号，再按回车。** 4～11 均把车停在真实搭塔准备位置，摆好实际作业朝向。记录的是底盘中心和车头姿态，不输入塔中心，不再加减夹爪距离。每塔只保留一个实测姿态，换前后爪不会自动生成另一面。编号按图纸方向，和采集顺序无关。
 
@@ -93,6 +96,8 @@ ros2 service list | grep -E '^/pgo/(waypoint|save_maps)$'
 
 - 打点窗口最长 0.60 秒，至少 4 帧、跨度 ≥0.28 秒，帧间隔 ≤0.22 秒。相对最新帧移动超过 2.5 cm、旋转超过约 2°、数据过期或重名会被拒绝。若提示 Stale scan，检查传感器时间与主机时间、里程计更新。
 - 回环候选要求时间差超过 60 秒、半径 1 m 内且有新关键帧，还需通过配准与后端检查。平稳重复观察起点附近固定结构，停车等优化稳定。原地等一分钟不能保证回环。
+
+**需要生成坡道时**　按 2 记录坡前水平地面，车头朝上坡方向。用遥控器连续正向上行，整车驶离坡面、保持朝向后在 L1 按 3。两点间不得倒车、搬车或绕行。重打 2 后要重新连续采集到 3。13 只标爬楼准备位，不能据此推断 L2 出口。尽量扫描完整 L2 四个立面和顶面。
 
 ## ④ B 保存，C 检查文件
 
@@ -126,6 +131,17 @@ PY
 
 确认保存检查通过，再在 B 输入 0，在 A 按 Ctrl+C。保留整套 maps/school 及当次安装、场地和起点记录。地图目录受 Git 忽略，推送代码不等于备份地图。首次遥控测试到这里即可。
 
-## 标定与导航另开入口
+## ⑥ 核对录包，再生成拓扑
+
+等待建图终端退出、录包落盘。C 运行以下命令。确认雷达和 IMU 的消息数量及录制时长，原始包不代替 S 保存。
+
+```bash
+ros2 bag info "$(ls -td bags/school/*/ | head -1)"
+./run.sh routes
+```
+
+查看 maps/school/routes-*/routes.png 和 graph.json 的 issues。首次地面短测可能缺少 L2 四面，这时保留地图和原包，使用人工标定后运行 `./run.sh routes --manual`。自动生成不开放通行，必须按 [order.md 第 3.3 节](order.md#auto-routes) 单独核验。菜单 39 只做跨层速度预览。先用 `./run.sh route-sim` 看合成例子，不会占用正式地图目录。
+
+## 手工标定与同层导航入口
 
 运行 `./run.sh field-menu`（主菜单 34），9 录入 field 启动先验，5 两点标定加独立检查，12 单位姿加远点检查，6 查看候选，7 导入实测停车节点，8 核验同层连边。只有两个地面点时不能完成两点加独立检查。详细条件见 [order.md](order.md#align)。**打点屏的 4 是录点，S 才是保存。**

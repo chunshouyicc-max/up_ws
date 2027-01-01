@@ -6,7 +6,7 @@ import numpy as np
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
+from launch.actions import ExecuteProcess, DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.actions import Node
 from br_bringup.geometry import digest, extrinsics, pose, xyzrpy
@@ -86,10 +86,26 @@ def start(ctx):
                          'body_from_base':i_b.flatten().tolist()}],
             remappings=[] if mode == 'mapping' else samples + [('/tf',scoped('/br/slam_tf'))]))
     if mode == 'mapping':
+        if os.getenv('BR_RECORD_MAP') == '1':
+            from br_bringup.recording import command
+            nodes.insert(0, ExecuteProcess(cmd=command(root,a['site']),output='screen',
+                                           sigterm_timeout='30',sigkill_timeout='10'))
         return nodes
 
     key = a['team']+'_'+a['start']
     starts = load(cfg/'start_poses.yaml') or {}
+    route_goal = os.getenv('BR_ROUTE_GOAL')
+    if route_goal:
+        from br_bringup.compile_field import approved
+        from br_bringup.mission_route import plan
+        if mode != 'auto' or session or a['payload'] != 'empty' or a['guard'] != 'true' or os.getenv('BR_NAV_UART'):
+            raise ValueError('仅支持独立空载预览')
+        routes, build = approved(root,a['site'],a['team'])
+        source = next((i for i,v in routes['nodes'].items() if v['name']==key),None)
+        if not source or not plan(routes,source,route_goal):
+            raise ValueError('起点或目标无效')
+        if key not in starts:
+            starts[key] = xyzrpy(np.asarray(routes['nodes'][source]['field_from_base']))
     if key not in starts:
         raise ValueError('Missing measured field pose: '+key)
     start_pose = xyzrpy(pose(starts[key]))
@@ -98,7 +114,7 @@ def start(ctx):
     alignment = [0.0]*6
     if mode not in ('slam','odom'):
         try:
-            data = load(site/'alignment.yaml')
+            data = routes['calibration'] if route_goal else load(site/'alignment.yaml')
             if not isinstance(data,dict) or data['map_sha256'] != digest(pcd):
                 raise ValueError('Map and alignment do not match')
             alignment = xyzrpy(pose(data['field_from_map']))
@@ -121,6 +137,10 @@ def start(ctx):
         parameters=[{'mode':'localization' if session and candidate else mode,
                      'managed':bool(session), 'wide_retry':wide, 'pcd':candidate, 'alignment':alignment,
                      'start_pose':start_pose,'body_from_base':xyzrpy(i_b),'timeout':timeout}]))
+    if route_goal:
+        nodes.append(Node(package='br_bringup',executable='route_preview',output='screen',
+            arguments=[source,route_goal,a['site'],a['team']]))
+        return nodes
     if nav:
         graph = cfg/'topology_map.json'
         topo = json.loads(graph.read_text())

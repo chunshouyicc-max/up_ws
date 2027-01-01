@@ -6,6 +6,10 @@
 
 **[现场操作与全部菜单](order.md) · [测试索引](tests/README.md) · [USART2 固件接口](docs/USART2.md) · [工程选型和回环约束](docs/engineering.md)**
 
+## 蓝方分层导航预览
+
+[一键建图录包与分层路线](order.md#auto-routes) · [合成场地实验](docs/field_routes.md)。保留 12 个固定停车位，另加可选 13 号 L1 爬楼准备位。地面到 L1 的单向坡道只输出空载预览，未接动力或 L2 爬楼。
+
 ## 从这里开始
 
 已装好依赖的机器进入仓库根目录执行。新机器先按 [构建环境](order.md#build) 准备，视觉依赖见 [D435 操作](order.md#vision)。导航和视觉可分别构建。
